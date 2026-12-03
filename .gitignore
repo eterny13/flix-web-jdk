@@ -1,0 +1,6 @@
+lib/
+build/
+artifact/
+flix.jar
+.DS_Store
+/tmp/flix-web-integration/
