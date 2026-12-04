@@ -11,10 +11,10 @@ The JDK `HttpServer` adapter for `flix-web-core`. All Java interop is confined h
 
 ```toml
 [dependencies]
-"github:eterny13/flix-web-core" = { version = "0.1.0", mount = "core", security = "plain" }
+"github:eterny13/flix-web-core" = { version = "0.2.0", mount = "core", security = "plain" }
 ```
 
-Flix dependencies only support packages published on GitHub; there are no local-path dependencies. This package resolves `flix-web-core` v0.1.0 from GitHub.
+Flix dependencies only support packages published on GitHub; there are no local-path dependencies. This package resolves `flix-web-core` v0.2.0 from GitHub.
 
 ## How to verify without a published core
 
