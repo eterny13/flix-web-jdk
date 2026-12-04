@@ -3,6 +3,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpServer
 import java.io.IOException
+import java.io.InputStream
 import java.io.PrintStream
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
@@ -10,7 +11,7 @@ import java.util.concurrent.Executors
 
 use core::Web.App.app
 use core::Web.Method.{Method, fromString}
-use core::Web.Request.{Request, mk, parseQuery}
+use core::Web.Request.{Request, mk, parseQuery, withHeaders}
 use core::Web.Response.{Response, status, contentType, body}
 use core::Web.Route.{Route, router}
 
@@ -35,9 +36,28 @@ def respond(exchange: HttpExchange, res: Response): Unit \ IO =
         case _: IOException => println("Failed to write response")
     }
 
+/// Reads the entire request body as a UTF-8 string.
+/// Returns the empty string on I/O failure.
+def readBody(exchange: HttpExchange): String \ IO =
+    try {
+        let stream: InputStream = exchange.getRequestBody();
+        let bytes = stream.readAllBytes();
+        stream.close();
+        String.fromBytes(Array.toVector(bytes))
+    } catch {
+        case _: IOException => ""
+    }
+
+/// Reads request headers from the Java exchange.
+/// Currently passes Content-Type through when present.
+def readHeaders(exchange: HttpExchange): Map[String, List[String]] \ IO =
+    let reqHeaders: Headers = exchange.getRequestHeaders();
+    match Object.toOption(reqHeaders.getFirst("Content-Type")) {
+        case Some(ct) => Map.singleton("Content-Type", ct :: Nil)
+        case None => Map.empty()
+    }
+
 /// Builds a Flix Request from a Java exchange.
-/// Limits, by design: headers are not copied yet, and the
-/// request body is not read yet (both are Step 3).
 /// The query string is taken from the raw URI text so that a
 /// missing query never has to go through a Java null.
 def toRequest(exchange: HttpExchange, method: Method): Request \ IO =
@@ -48,15 +68,24 @@ def toRequest(exchange: HttpExchange, method: Method): Request \ IO =
         case _ :: q :: _ => parseQuery(q)
         case _ => Map.empty()
     };
-    mk(method, path, qs, "")
+    let reqBody = readBody(exchange);
+    let reqHeaders = readHeaders(exchange);
+    withHeaders(reqHeaders, mk(method, path, qs, reqBody))
+
+/// Formats a one-line access log entry such as "POST /users -> 201".
+def formatLog(methodName: String, path: String, resStatus: Int32): String =
+    "${methodName} ${path} -> ${resStatus}"
 
 def appHandler(routes: List[Route]): HttpHandler \ IO = new HttpHandler {
     def handle(_this: HttpHandler, exchange: HttpExchange): Unit \ IO =
         let methodName = exchange.getRequestMethod();
-        match fromString(methodName) {
-            case Some(m) => respond(exchange, router(routes, toRequest(exchange, m)))
-            case None => respond(exchange, Response.methodNotAllowed())
-        }
+        let path = exchange.getRequestURI().getPath();
+        let res = match fromString(methodName) {
+            case Some(m) => router(routes, toRequest(exchange, m))
+            case None => Response.methodNotAllowed()
+        };
+        respond(exchange, res);
+        println(formatLog(methodName, path, status(res)))
 }
 
 /// Starts the JDK HttpServer on `port` with the given routes
