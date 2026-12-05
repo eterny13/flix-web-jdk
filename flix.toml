@@ -6,7 +6,7 @@ repository = "github:eterny13/flix-web-jdk"
 [dependencies]
 # The core package is published on GitHub first (see README).
 # Flix has no local-path dependency: this entry only resolves
-# after flix-web-core v0.1.0 is released on GitHub.
+# after flix-web-core v0.2.0 is released on GitHub.
 # Until then, use the integration build in scripts/build-integration.sh,
 # which checks core + jdk together without the GitHub dependency.
 "github:eterny13/flix-web-core" = { version = "0.2.0", mount = "core", security = "plain" }
