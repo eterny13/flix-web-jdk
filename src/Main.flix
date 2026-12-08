@@ -15,6 +15,7 @@ use core::Web.App.app
 use core::Web.Method.{Method, fromString}
 use core::Web.Request.{Request, mk, parseQuery, withHeaders}
 use core::Web.Response.{Response, status, contentType, body}
+use core::Web.Response.{headers => responseHeaders}
 use core::Web.Route.{Route, router}
 
 /// Adapter boundary: converts a Java HttpExchange into a Flix
@@ -24,19 +25,33 @@ use core::Web.Route.{Route, router}
 /// pure and lives in the core package (flix-web-core).
 def respond(exchange: HttpExchange, res: Response): Unit \ IO =
     try {
-        let headers: Headers = exchange.getResponseHeaders();
-        headers.set("Content-Type", contentType(res));
-        // Content-Length must be the UTF-8 byte length, not the
-        // character count: String.length("あ") is 1 but its UTF-8
-        // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
-        let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
-        exchange.sendResponseHeaders(status(res), byteLength);
-        let out = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
-        out.print(body(res));
-        out.close()
+        let out: Headers = exchange.getResponseHeaders();
+        // Extra headers from the Response (Allow, Location, ...). Content-Type
+        // is set from `contentType` below.
+        List.forEach(match (name, values) -> List.forEach(v -> out.add(name, v), values), Map.toList(responseHeaders(res)));
+        if (hasNoBody(status(res))) {
+            // 1xx / 204 / 304 must not carry a body or a Content-Type;
+            // length -1 tells the JDK server to send no body at all.
+            exchange.sendResponseHeaders(status(res), -1i64);
+            exchange.close()
+        } else {
+            out.set("Content-Type", contentType(res));
+            // Content-Length must be the UTF-8 byte length, not the
+            // character count: String.length("あ") is 1 but its UTF-8
+            // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
+            let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
+            exchange.sendResponseHeaders(status(res), byteLength);
+            let stream = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
+            stream.print(body(res));
+            stream.close()
+        }
     } catch {
         case _: IOException => println("Failed to write response")
     }
+
+/// True for statuses that must not have a response body.
+def hasNoBody(code: Int32): Bool =
+    code < 200 or code == 204 or code == 304
 
 /// Default request body limit: 1 MiB.
 def defaultMaxBodyBytes(): Int32 = 1048576

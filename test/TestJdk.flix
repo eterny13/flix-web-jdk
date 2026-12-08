@@ -11,7 +11,7 @@ use core::Web.App.{app, handle}
 use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders}
 use core::Web.Request.{body => requestBody}
-use core::Web.Response.{Response, body, ok, status}
+use core::Web.Response.{Response, body, ok, status, withHeader}
 use core::Web.Route.{Route, get, post}
 
 def jdkReq(method: Method, path: String): Request =
@@ -211,3 +211,62 @@ def testJdkHttpUsersJsonUnsupportedMediaType(): Unit \ { Assert, IO } =
         sendRequestH(port, "POST", "/users-json", ("Content-Type", "text/plain") :: Nil, Some("{}"))
     );
     assertEq(expected = 415, code)
+
+def sendForHeader(port: Int32, method: String, path: String, name: String): (Int32, String) \ IO =
+    try {
+        let url = URI.create("http://127.0.0.1:${port}${path}").toURL();
+        let conn = unchecked_cast(url.openConnection() as HttpURLConnection);
+        conn.setRequestMethod(method);
+        let code = conn.getResponseCode();
+        let value = match Object.toOption(conn.getHeaderField(name)) {
+            case Some(v) => v
+            case None => "none"
+        };
+        conn.disconnect();
+        (code, value)
+    } catch {
+        case _: IOException => (-1, "IOException")
+    }
+
+@Test
+def testJdkHttpDeleteIs204WithoutBody(): Unit \ { Assert, IO } =
+    let (code, respBody) = withTestServer(app(), port ->
+        sendRequestH(port, "DELETE", "/users/7", Nil, None)
+    );
+    assertEq(expected = (204, ""), (code, respBody))
+
+@Test
+def testJdkHttpNoContentTypeOn204(): Unit \ { Assert, IO } =
+    let (code, ct) = withTestServer(app(), port ->
+        sendForHeader(port, "DELETE", "/users/7", "Content-Type")
+    );
+    assertEq(expected = (204, "none"), (code, ct))
+
+@Test
+def testJdkHttpAllowHeaderOn405(): Unit \ { Assert, IO } =
+    let (code, allow) = withTestServer(app(), port ->
+        sendForHeader(port, "POST", "/users/42", "Allow")
+    );
+    assertEq(expected = (405, "GET, PUT, DELETE"), (code, allow))
+
+@Test
+def testJdkHttpMiddlewareHeaderSent(): Unit \ { Assert, IO } =
+    let (code, v) = withTestServer(app(), port ->
+        sendForHeader(port, "GET", "/", "X-Content-Type-Options")
+    );
+    assertEq(expected = (200, "nosniff"), (code, v))
+
+@Test
+def testJdkHttpCustomResponseHeader(): Unit \ { Assert, IO } =
+    let routes = get("/h", _ -> withHeader("X-Test", "v1", ok("x"))) :: Nil;
+    let (code, v) = withTestServer(routes, port ->
+        sendForHeader(port, "GET", "/h", "X-Test")
+    );
+    assertEq(expected = (200, "v1"), (code, v))
+
+@Test
+def testJdkHttpPutUserJson(): Unit \ { Assert, IO } =
+    let (code, respBody) = withTestServer(app(), port ->
+        sendRequestH(port, "PUT", "/users/7", ("Content-Type", "application/json") :: Nil, Some("{\"name\":\"alice\",\"age\":30}"))
+    );
+    assertEq(expected = (200, "{\"age\":30,\"id\":7,\"name\":\"alice\"}"), (code, respBody))
