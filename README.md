@@ -5,16 +5,16 @@ The JDK `HttpServer` adapter for `flix-web-core`. All Java interop is confined h
 ## What's included
 
 - `Main.flix` — `serve(port, routes)` / `appHandler` / `toRequest` / `readBody` / `readHeaders` / `formatLog` / `respond`. `main` is just `serve(8080, app())`. It reads the UTF-8 request body, forwards the `Content-Type` request header, and logs one line per request (`METHOD /path -> status`).
-- `test/TestJdk.flix` — 12 tests covering core routing, log formatting, query decoding, header passing, and live JDK `HttpServer` request/response behavior.
+- `test/TestJdk.flix` — 17 tests covering core routing, log formatting, query decoding, header passing, and live JDK `HttpServer` request/response behavior.
 
 ## Dependencies
 
 ```toml
 [dependencies]
-"github:eterny13/flix-web-core" = { version = "0.2.0", mount = "core", security = "plain" }
+"github:eterny13/flix-web-core" = { version = "0.4.0", mount = "core", security = "plain" }
 ```
 
-Flix dependencies only support packages published on GitHub; there are no local-path dependencies. This package resolves `flix-web-core` v0.2.0 from GitHub.
+Flix dependencies only support packages published on GitHub; there are no local-path dependencies. This package resolves `flix-web-core` v0.4.0 from GitHub.
 
 ## How to verify without a published core
 
@@ -24,10 +24,12 @@ Flix dependencies only support packages published on GitHub; there are no local-
 
 ```sh
 java -jar flix.jar check
-java -jar flix.jar test        # 12 tests
+java -jar flix.jar test        # 17 tests
 java -jar flix.jar run         # starts at http://localhost:8080/
 ```
 
 ## Limitations
 
-- Only the `Content-Type` request header is forwarded into `Request` in Step 3; arbitrary request headers are not copied yet.
+- All request headers are forwarded into `Request.headers` (Step 6). Names keep the casing Java reports (e.g. `Content-type`); `Request.header` is case-insensitive.
+- The request body is limited to 1 MiB; a larger body gets `413` with `{"error":"payload too large"}` before routing. The limit is read with `readNBytes(limit + 1)`, so oversized bodies are never fully buffered.
+- Response headers other than `Content-Type` are not supported yet.

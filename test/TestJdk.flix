@@ -10,6 +10,7 @@ use Assert.{assertEq}
 use core::Web.App.{app, handle}
 use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders}
+use core::Web.Request.{body => requestBody}
 use core::Web.Response.{Response, body, ok, status}
 use core::Web.Route.{Route, get, post}
 
@@ -22,8 +23,11 @@ def readStreamUtf8(stream: InputStream): String \ IO =
     String.fromBytes(Array.toVector(bytes))
 
 def withTestServer(routes: List[Route], f: Int32 -> (Int32, String) \ IO): (Int32, String) \ IO =
+    withTestServerLimit(1048576, routes, f)
+
+def withTestServerLimit(limit: Int32, routes: List[Route], f: Int32 -> (Int32, String) \ IO): (Int32, String) \ IO =
     let server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.createContext("/", appHandler(routes));
+    server.createContext("/", appHandlerWithLimit(limit, routes));
     server.start();
     let port = server.getAddress().getPort();
     let result = f(port);
@@ -37,14 +41,24 @@ def sendRequest(
     contentType: Option[String],
     reqBody: Option[String]
 ): (Int32, String) \ IO =
+    let hs = match contentType {
+        case Some(ct) => ("Content-Type", ct) :: Nil
+        case None => Nil
+    };
+    sendRequestH(port, method, pathAndQuery, hs, reqBody)
+
+def sendRequestH(
+    port: Int32,
+    method: String,
+    pathAndQuery: String,
+    reqHeaders: List[(String, String)],
+    reqBody: Option[String]
+): (Int32, String) \ IO =
     try {
         let url = URI.create("http://127.0.0.1:${port}${pathAndQuery}").toURL();
         let conn = unchecked_cast(url.openConnection() as HttpURLConnection);
         conn.setRequestMethod(method);
-        match contentType {
-            case Some(ct) => conn.setRequestProperty("Content-Type", ct)
-            case None => ()
-        };
+        List.forEach(match (k, v) -> conn.setRequestProperty(k, v), reqHeaders);
         match reqBody {
             case Some(b) =>
                 conn.setDoOutput(true);
@@ -149,3 +163,51 @@ def testJdkHttpPercentDecodeQuery(): Unit \ { Assert, IO } =
         sendRequest(port, "GET", "/search?q=%E6%97%A5%E6%9C%AC%E8%AA%9E", None, None)
     );
     assertEq(expected = (200, "Search: 日本語"), (code, respBody))
+
+def echoHeader(name: String): Request -> Response =
+    req -> match header(name, req) {
+        case Some(v) => ok(v)
+        case None => ok("none")
+    }
+
+def echoBodyLength(req: Request): Response =
+    ok("${String.length(requestBody(req))}")
+
+@Test
+def testJdkHttpAllHeadersPassed(): Unit \ { Assert, IO } =
+    let routes = get("/h", echoHeader("Authorization")) :: Nil;
+    let (code, respBody) = withTestServer(routes, port ->
+        sendRequestH(port, "GET", "/h", ("Authorization", "Bearer abc") :: Nil, None)
+    );
+    assertEq(expected = (200, "Bearer abc"), (code, respBody))
+
+@Test
+def testJdkHttpHeaderLookupCaseInsensitive(): Unit \ { Assert, IO } =
+    let routes = get("/h", echoHeader("x-request-id")) :: Nil;
+    let (code, respBody) = withTestServer(routes, port ->
+        sendRequestH(port, "GET", "/h", ("X-Request-Id", "r-1") :: Nil, None)
+    );
+    assertEq(expected = (200, "r-1"), (code, respBody))
+
+@Test
+def testJdkHttpBodyWithinLimit(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let (code, respBody) = withTestServerLimit(16, routes, port ->
+        sendRequestH(port, "POST", "/len", Nil, Some("0123456789abcdef"))
+    );
+    assertEq(expected = (200, "16"), (code, respBody))
+
+@Test
+def testJdkHttpBodyTooLarge(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let (code, respBody) = withTestServerLimit(16, routes, port ->
+        sendRequestH(port, "POST", "/len", Nil, Some("0123456789abcdefX"))
+    );
+    assertEq(expected = (413, "{\"error\":\"payload too large\"}"), (code, respBody))
+
+@Test
+def testJdkHttpUsersJsonUnsupportedMediaType(): Unit \ { Assert, IO } =
+    let (code, _) = withTestServer(app(), port ->
+        sendRequestH(port, "POST", "/users-json", ("Content-Type", "text/plain") :: Nil, Some("{}"))
+    );
+    assertEq(expected = 415, code)

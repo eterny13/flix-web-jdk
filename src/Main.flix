@@ -6,6 +6,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.PrintStream
 import java.net.InetSocketAddress
+import java.util.Iterator
+import java.util.Objects
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
@@ -36,31 +38,59 @@ def respond(exchange: HttpExchange, res: Response): Unit \ IO =
         case _: IOException => println("Failed to write response")
     }
 
-/// Reads the entire request body as a UTF-8 string.
-/// Returns the empty string on I/O failure.
-def readBody(exchange: HttpExchange): String \ IO =
+/// Default request body limit: 1 MiB.
+def defaultMaxBodyBytes(): Int32 = 1048576
+
+/// 413 Payload Too Large, as {"error": "..."}.
+def payloadTooLarge(): Response =
+    Response.mk(413, "application/json; charset=utf-8", "{\"error\":\"payload too large\"}")
+
+/// Reads the request body as a UTF-8 string, reading at most `limit + 1`
+/// bytes. Returns None if the body is larger than `limit` bytes, and
+/// Some("") on I/O failure.
+def readBody(exchange: HttpExchange, limit: Int32): Option[String] \ IO =
     try {
         let stream: InputStream = exchange.getRequestBody();
-        let bytes = stream.readAllBytes();
+        let bytes = stream.readNBytes(limit + 1);
         stream.close();
-        String.fromBytes(Array.toVector(bytes))
+        if (Array.length(bytes) > limit)
+            None
+        else
+            Some(String.fromBytes(Array.toVector(bytes)))
     } catch {
-        case _: IOException => ""
+        case _: IOException => Some("")
     }
 
-/// Reads request headers from the Java exchange.
-/// Currently passes Content-Type through when present.
+/// Reads every request header from the Java exchange.
+/// Header names keep the casing Java reports; `Request.header` looks
+/// them up case-insensitively. Multiple values are kept in order.
 def readHeaders(exchange: HttpExchange): Map[String, List[String]] \ IO =
     let reqHeaders: Headers = exchange.getRequestHeaders();
-    match Object.toOption(reqHeaders.getFirst("Content-Type")) {
-        case Some(ct) => Map.singleton("Content-Type", ct :: Nil)
-        case None => Map.empty()
-    }
+    collectHeaders(reqHeaders, reqHeaders.keySet().iterator(), Map.empty())
 
-/// Builds a Flix Request from a Java exchange.
+def collectHeaders(
+    reqHeaders: Headers,
+    keys: Iterator[String],
+    acc: Map[String, List[String]]
+): Map[String, List[String]] \ IO =
+    if (keys.hasNext()) {
+        let name = Objects.toString(keys.next());
+        let vs = collectValues(reqHeaders, name, 0, reqHeaders.get(name).size());
+        collectHeaders(reqHeaders, keys, Map.insert(name, vs, acc))
+    } else
+        acc
+
+def collectValues(reqHeaders: Headers, name: String, i: Int32, n: Int32): List[String] \ IO =
+    if (i >= n)
+        Nil
+    else
+        Objects.toString(reqHeaders.get(name).get(i)) :: collectValues(reqHeaders, name, i + 1, n)
+
+/// Builds a Flix Request from a Java exchange, or None if the body
+/// exceeds `limit` bytes.
 /// The query string is taken from the raw URI text so that a
 /// missing query never has to go through a Java null.
-def toRequest(exchange: HttpExchange, method: Method): Request \ IO =
+def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Option[Request] \ IO =
     let uri = exchange.getRequestURI();
     let path = uri.getPath();
     let raw = uri.toString();
@@ -68,20 +98,29 @@ def toRequest(exchange: HttpExchange, method: Method): Request \ IO =
         case _ :: q :: _ => parseQuery(q)
         case _ => Map.empty()
     };
-    let reqBody = readBody(exchange);
-    let reqHeaders = readHeaders(exchange);
-    withHeaders(reqHeaders, mk(method, path, qs, reqBody))
+    match readBody(exchange, limit) {
+        case None => None
+        case Some(reqBody) =>
+            let reqHeaders = readHeaders(exchange);
+            Some(withHeaders(reqHeaders, mk(method, path, qs, reqBody)))
+    }
 
 /// Formats a one-line access log entry such as "POST /users -> 201".
 def formatLog(methodName: String, path: String, resStatus: Int32): String =
     "${methodName} ${path} -> ${resStatus}"
 
-def appHandler(routes: List[Route]): HttpHandler \ IO = new HttpHandler {
+def appHandler(routes: List[Route]): HttpHandler \ IO =
+    appHandlerWithLimit(defaultMaxBodyBytes(), routes)
+
+def appHandlerWithLimit(limit: Int32, routes: List[Route]): HttpHandler \ IO = new HttpHandler {
     def handle(_this: HttpHandler, exchange: HttpExchange): Unit \ IO =
         let methodName = exchange.getRequestMethod();
         let path = exchange.getRequestURI().getPath();
         let res = match fromString(methodName) {
-            case Some(m) => router(routes, toRequest(exchange, m))
+            case Some(m) => match toRequest(exchange, m, limit) {
+                case Some(req) => router(routes, req)
+                case None => payloadTooLarge()
+            }
             case None => Response.methodNotAllowed()
         };
         respond(exchange, res);
