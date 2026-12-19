@@ -4,6 +4,7 @@ import java.io.InputStream
 import java.io.PrintStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -14,7 +15,8 @@ use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders}
 use core::Web.Request.{body => requestBody}
 use core::Web.Response.{Response, body, ok, status, withHeader}
-use core::Web.Route.{Route, get, post}
+use core::Web.Route.{Route, get, post, head => headRoute}
+use core::Web.Cors.{apply => corsApply, defaultConfig => corsDefaultConfig, withAllowOrigins => corsWithAllowOrigins}
 
 def jdkReq(method: Method, path: String): Request =
     mk(method, path, Map.empty(), "")
@@ -35,6 +37,76 @@ def withTestServerLimit(limit: Int32, routes: List[Route], f: Int32 -> a \ IO): 
     let result = f(port);
     server.stop(0);
     result
+
+def parseRawResponse(raw: String): (Int32, Map[String, List[String]], String) =
+    match String.splitOn(substr = "\r\n\r\n", raw) {
+        case head :: bodyParts =>
+            let respBody = List.join("\r\n\r\n", bodyParts);
+            match String.splitOn(substr = "\r\n", head) {
+                case statusLine :: headerLines =>
+                    let code = match String.splitOn(substr = " ", statusLine) {
+                        case _ :: c :: _ => Option.getWithDefault(-1, Int32.fromString(c))
+                        case _ => -1
+                    };
+                    let hs = List.foldLeft((acc, line) ->
+                        match String.indexOf(substr = ":", line) {
+                            case Some(i) =>
+                                let name = String.toLowerCase(String.trim(String.take(i, line)));
+                                let value = String.trim(String.drop(i + 1, line));
+                                let prev = match Map.get(name, acc) {
+                                    case Some(vs) => vs
+                                    case None => Nil
+                                };
+                                Map.insert(name, List.append(prev, value :: Nil), acc)
+                            case None => acc
+                        }, Map.empty(), headerLines);
+                    (code, hs, respBody)
+                case Nil => (-1, Map.empty(), "")
+            }
+        case _ => (-1, Map.empty(), "")
+    }
+
+def rawHeader(name: String, hs: Map[String, List[String]]): String =
+    match Map.get(String.toLowerCase(name), hs) {
+        case Some(v :: _) => v
+        case _ => "none"
+    }
+
+def rawRequest(
+    port: Int32,
+    method: String,
+    pathAndQuery: String,
+    reqHeaders: List[(String, String)],
+    reqBody: Option[String]
+): (Int32, Map[String, List[String]], String) \ IO =
+    try {
+        let bodyStr = match reqBody {
+            case Some(b) => b
+            case None => ""
+        };
+        let bodyHeaders = match reqBody {
+            case Some(b) => ("Content-Length", "${String.length(b)}") :: Nil
+            case None => Nil
+        };
+        let allHeaders = ("Host", "127.0.0.1:${port}") :: ("Connection", "close") :: List.append(reqHeaders, bodyHeaders);
+        let lines = List.map(match (k, v) -> "${k}: ${v}\r\n", allHeaders);
+        let reqText = "${method} ${pathAndQuery} HTTP/1.1\r\n" + List.join("", lines) + "\r\n" + bodyStr;
+        let socket = new Socket("127.0.0.1", port);
+        let out = socket.getOutputStream();
+        region rc {
+            let arr = Vector.toArray(rc, String.toBytes(reqText));
+            out.write(arr)
+        };
+        out.flush();
+        let input = socket.getInputStream();
+        let rawBytes = input.readAllBytes();
+        input.close();
+        out.close();
+        socket.close();
+        parseRawResponse(String.fromBytes(Array.toVector(rawBytes)))
+    } catch {
+        case _: IOException => (-1, Map.empty(), "IOException")
+    }
 
 def sendRequest(
     port: Int32,
@@ -60,6 +132,7 @@ def sendRequestH(
         let url = URI.create("http://127.0.0.1:${port}${pathAndQuery}").toURL();
         let conn = unchecked_cast(url.openConnection() as HttpURLConnection);
         conn.setRequestMethod(method);
+        conn.setInstanceFollowRedirects(false);
         List.forEach(match (k, v) -> conn.setRequestProperty(k, v), reqHeaders);
         match reqBody {
             case Some(b) =>
@@ -219,6 +292,31 @@ def sendForHeader(port: Int32, method: String, path: String, name: String): (Int
         let url = URI.create("http://127.0.0.1:${port}${path}").toURL();
         let conn = unchecked_cast(url.openConnection() as HttpURLConnection);
         conn.setRequestMethod(method);
+        conn.setInstanceFollowRedirects(false);
+        let code = conn.getResponseCode();
+        let value = match Object.toOption(conn.getHeaderField(name)) {
+            case Some(v) => v
+            case None => "none"
+        };
+        conn.disconnect();
+        (code, value)
+    } catch {
+        case _: IOException => (-1, "IOException")
+    }
+
+def sendForHeaderH(
+    port: Int32,
+    method: String,
+    path: String,
+    reqHeaders: List[(String, String)],
+    name: String
+): (Int32, String) \ IO =
+    try {
+        let url = URI.create("http://127.0.0.1:${port}${path}").toURL();
+        let conn = unchecked_cast(url.openConnection() as HttpURLConnection);
+        conn.setRequestMethod(method);
+        conn.setInstanceFollowRedirects(false);
+        List.forEach(match (k, v) -> conn.setRequestProperty(k, v), reqHeaders);
         let code = conn.getResponseCode();
         let value = match Object.toOption(conn.getHeaderField(name)) {
             case Some(v) => v
@@ -249,7 +347,7 @@ def testJdkHttpAllowHeaderOn405(): Unit \ { Assert, IO } =
     let (code, allow) = withTestServer(app(), port ->
         sendForHeader(port, "POST", "/users/42", "Allow")
     );
-    assertEq(expected = (405, "GET, PUT, DELETE"), (code, allow))
+    assertEq(expected = (405, "GET, HEAD, PUT, DELETE"), (code, allow))
 
 @Test
 def testJdkHttpMiddlewareHeaderSent(): Unit \ { Assert, IO } =
@@ -370,3 +468,139 @@ def testJdkHttpStaticEmptyAppIs404(): Unit \ { Assert, IO } =
         sendRequest(port, "GET", "/static/index.html", None, None)
     );
     assertEq(expected = 404, code)
+
+// ---- Step 9: HEAD, cookies, forms, redirects, CORS, conditional/range static
+
+@Test
+def testJdkHttpHeadFallsBackToGet(): Unit \ { Assert, IO } =
+    let ((code, respBody), (hcode, ct)) = withTestServer(app(), port -> (
+        sendRequest(port, "HEAD", "/", None, None),
+        sendForHeaderH(port, "HEAD", "/", Nil, "Content-Type")
+    ));
+    assertEq(expected = (200, ""), (code, respBody));
+    assertEq(expected = (200, "text/plain; charset=utf-8"), (hcode, ct))
+
+@Test
+def testJdkHttpExplicitHeadRoute(): Unit \ { Assert, IO } =
+    let routes =
+        get("/h", _ -> withHeader("X-From", "get", ok("get-body"))) ::
+        headRoute("/h", _ -> withHeader("X-From", "head", ok("head-body"))) ::
+        Nil;
+    let ((code, respBody), (hcode, xfrom)) = withTestServer(routes, port -> (
+        sendRequest(port, "HEAD", "/h", None, None),
+        sendForHeaderH(port, "HEAD", "/h", Nil, "X-From")
+    ));
+    assertEq(expected = (200, ""), (code, respBody));
+    assertEq(expected = (200, "head"), (hcode, xfrom))
+
+@Test
+def testJdkHttpSetCookieAndCookieRequest(): Unit \ { Assert, IO } =
+    let ((scCode, setCookie), (c2, b2), (c3, b3)) = withTestServer(app(), port -> (
+        sendForHeaderH(port, "GET", "/set-cookie", Nil, "Set-Cookie"),
+        sendRequestH(port, "GET", "/cookie", ("Cookie", "session=abc; theme=dark") :: Nil, None),
+        sendRequest(port, "GET", "/cookie", None, None)
+    ));
+    assertEq(expected = (200, "session=demo; Path=/; SameSite=Lax; HttpOnly"), (scCode, setCookie));
+    assertEq(expected = (200, "Cookie: abc"), (c2, b2));
+    assertEq(expected = (200, "Cookie: (none)"), (c3, b3))
+
+@Test
+def testJdkHttpFormRoute(): Unit \ { Assert, IO } =
+    let ((code, resp), (badCode, badBody)) = withTestServer(app(), port -> (
+        sendRequestH(port, "POST", "/form",
+            ("Content-Type", "application/x-www-form-urlencoded") :: Nil,
+            Some("name=alice+smith&role=admin")),
+        sendRequestH(port, "POST", "/form",
+            ("Content-Type", "text/plain") :: Nil,
+            Some("name=x"))
+    ));
+    assertEq(expected = (200, "{\"name\":\"alice smith\",\"role\":\"admin\"}"), (code, resp));
+    assertEq(expected = 415, badCode);
+    assertTrue(String.contains(substr = "application/x-www-form-urlencoded", badBody))
+
+@Test
+def testJdkHttpRedirect(): Unit \ { Assert, IO } =
+    let ((code, respBody), (hcode, loc)) = withTestServer(app(), port -> (
+        sendRequest(port, "GET", "/redirect", None, None),
+        sendForHeaderH(port, "GET", "/redirect", Nil, "Location")
+    ));
+    assertEq(expected = (302, ""), (code, respBody));
+    assertEq(expected = (302, "/"), (hcode, loc))
+
+@Test
+def testJdkHttpCorsPreflightAndSimple(): Unit \ { Assert, IO } =
+    let routes = corsApply(corsDefaultConfig(),
+        get("/cors", _ -> ok("cors")) :: Nil);
+    let preHeaders =
+        ("Origin", "https://example.com") ::
+        ("Access-Control-Request-Method", "POST") ::
+        ("Access-Control-Request-Headers", "content-type") ::
+        Nil;
+    let ((p1, h1, _), (p2, h2, _), (p3, h3, _), (g1, h4, _)) = withTestServer(routes, port -> (
+        rawRequest(port, "OPTIONS", "/cors", preHeaders, None),
+        rawRequest(port, "OPTIONS", "/cors", preHeaders, None),
+        rawRequest(port, "OPTIONS", "/cors", preHeaders, None),
+        rawRequest(port, "GET", "/cors", ("Origin", "https://example.com") :: Nil, None)
+    ));
+    assertEq(expected = (204, "*"), (p1, rawHeader("Access-Control-Allow-Origin", h1)));
+    assertEq(expected = (204, "GET, POST, PUT, DELETE, PATCH, HEAD"), (p2, rawHeader("Access-Control-Allow-Methods", h2)));
+    assertEq(expected = (204, "Content-Type, Authorization"), (p3, rawHeader("Access-Control-Allow-Headers", h3)));
+    assertEq(expected = (200, "*"), (g1, rawHeader("Access-Control-Allow-Origin", h4)));
+    let (missCode, _, _) = withTestServer(routes, port ->
+        rawRequest(port, "OPTIONS", "/nope",
+            ("Origin", "https://example.com") :: ("Access-Control-Request-Method", "GET") :: Nil,
+            None)
+    );
+    assertEq(expected = 404, missCode);
+    let restricted = corsApply(
+        corsWithAllowOrigins("https://ok.example" :: Nil, corsDefaultConfig()),
+        get("/cors", _ -> ok("cors")) :: Nil);
+    let (denyCode, _, _) = withTestServer(restricted, port ->
+        rawRequest(port, "OPTIONS", "/cors",
+            ("Origin", "https://evil.example") :: ("Access-Control-Request-Method", "GET") :: Nil,
+            None)
+    );
+    assertEq(expected = 403, denyCode)
+
+@Test
+def testJdkHttpStaticConditionalGet(): Unit \ { Assert, IO } =
+    let files = loadStaticDir("static");
+    let (tagCode, tag) = withTestServer(appWith(files), port ->
+        sendForHeaderH(port, "GET", "/static/hello.txt", Nil, "ETag")
+    );
+    assertEq(expected = 200, tagCode);
+    assertTrue(String.startsWith(prefix = "\"", tag));
+    let ((code304, body304), (etagCode, etag304)) = withTestServer(appWith(files), port -> (
+        sendRequestH(port, "GET", "/static/hello.txt", ("If-None-Match", tag) :: Nil, None),
+        sendForHeaderH(port, "GET", "/static/hello.txt", ("If-None-Match", tag) :: Nil, "ETag")
+    ));
+    assertEq(expected = (304, ""), (code304, body304));
+    assertEq(expected = (304, tag), (etagCode, etag304))
+
+@Test
+def testJdkHttpStaticRangeResponses(): Unit \ { Assert, IO } =
+    let files = loadStaticDir("static");
+    let rangeHeaders = ("Range", "bytes=0-4") :: Nil;
+    let ((code, respBody), (hcode, cr), (acode, ar)) = withTestServer(appWith(files), port -> (
+        sendRequestH(port, "GET", "/static/hello.txt", rangeHeaders, None),
+        sendForHeaderH(port, "GET", "/static/hello.txt", rangeHeaders, "Content-Range"),
+        sendForHeaderH(port, "GET", "/static/hello.txt", rangeHeaders, "Accept-Ranges")
+    ));
+    assertEq(expected = (206, "Hello"), (code, respBody));
+    assertEq(expected = (206, "bytes 0-4/28"), (hcode, cr));
+    assertEq(expected = (206, "bytes"), (acode, ar));
+    let (unsatCode, unsatBody) = withTestServer(appWith(files), port ->
+        sendRequestH(port, "GET", "/static/hello.txt", ("Range", "bytes=999-") :: Nil, None)
+    );
+    assertEq(expected = 416, unsatCode);
+    assertTrue(String.contains(substr = "range not satisfiable", unsatBody))
+
+@Test
+def testJdkHttpHeadStatic(): Unit \ { Assert, IO } =
+    let files = loadStaticDir("static");
+    let ((code, respBody), (hcode, ct)) = withTestServer(appWith(files), port -> (
+        sendRequest(port, "HEAD", "/static/hello.txt", None, None),
+        sendForHeaderH(port, "HEAD", "/static/hello.txt", Nil, "Content-Type")
+    ));
+    assertEq(expected = (200, ""), (code, respBody));
+    assertEq(expected = (200, "text/plain; charset=utf-8"), (hcode, ct))

@@ -41,20 +41,27 @@ def respond(exchange: HttpExchange, res: Response): Unit \ IO =
             exchange.close()
         } else {
             out.set("Content-Type", contentType(res));
-            match bodyBytes(res) {
-                case Some(bs) =>
-                    // Raw bytes (static images, fonts, ...): write them
-                    // as-is. Content-Length is the byte count itself.
-                    respondBinary(exchange, status(res), bs)
-                case None =>
-                    // Content-Length must be the UTF-8 byte length, not the
-                    // character count: String.length("あ") is 1 but its UTF-8
-                    // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
-                    let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
-                    exchange.sendResponseHeaders(status(res), byteLength);
-                    let stream = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
-                    stream.print(body(res));
-                    stream.close()
+            if (exchange.getRequestMethod() == "HEAD") {
+                // HEAD has the same status and headers as GET but never a
+                // body; the JDK server would reject writes with length -1.
+                exchange.sendResponseHeaders(status(res), -1i64);
+                exchange.close()
+            } else {
+                match bodyBytes(res) {
+                    case Some(bs) =>
+                        // Raw bytes (static images, fonts, ...): write them
+                        // as-is. Content-Length is the byte count itself.
+                        respondBinary(exchange, status(res), bs)
+                    case None =>
+                        // Content-Length must be the UTF-8 byte length, not the
+                        // character count: String.length("あ") is 1 but its UTF-8
+                        // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
+                        let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
+                        exchange.sendResponseHeaders(status(res), byteLength);
+                        let stream = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
+                        stream.print(body(res));
+                        stream.close()
+                }
             }
         }
     } catch {
