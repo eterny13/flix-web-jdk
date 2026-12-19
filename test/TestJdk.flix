@@ -5,9 +5,11 @@ import java.io.PrintStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Paths
 
-use Assert.{assertEq}
-use core::Web.App.{app, handle}
+use Assert.{assertEq, assertTrue}
+use core::Web.App.{app, appWith, handle}
 use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders}
 use core::Web.Request.{body => requestBody}
@@ -22,10 +24,10 @@ def readStreamUtf8(stream: InputStream): String \ IO =
     stream.close();
     String.fromBytes(Array.toVector(bytes))
 
-def withTestServer(routes: List[Route], f: Int32 -> (Int32, String) \ IO): (Int32, String) \ IO =
+def withTestServer(routes: List[Route], f: Int32 -> a \ IO): a \ IO =
     withTestServerLimit(1048576, routes, f)
 
-def withTestServerLimit(limit: Int32, routes: List[Route], f: Int32 -> (Int32, String) \ IO): (Int32, String) \ IO =
+def withTestServerLimit(limit: Int32, routes: List[Route], f: Int32 -> a \ IO): a \ IO =
     let server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/", appHandlerWithLimit(limit, routes));
     server.start();
@@ -270,3 +272,101 @@ def testJdkHttpPutUserJson(): Unit \ { Assert, IO } =
         sendRequestH(port, "PUT", "/users/7", ("Content-Type", "application/json") :: Nil, Some("{\"name\":\"alice\",\"age\":30}"))
     );
     assertEq(expected = (200, "{\"age\":30,\"id\":7,\"name\":\"alice\"}"), (code, respBody))
+
+// ---- Static files: adapter-side directory loading and per-request serving
+
+def readStreamBytes(stream: InputStream): List[Int8] \ IO =
+    let bytes = stream.readAllBytes();
+    stream.close();
+    Vector.toList(Array.toVector(bytes))
+
+/// GETs `pathAndQuery` and returns the status and the raw response bytes,
+/// so binary files can be compared without a UTF-8 round trip.
+def sendRequestBytes(port: Int32, pathAndQuery: String): (Int32, List[Int8]) \ IO =
+    try {
+        let url = URI.create("http://127.0.0.1:${port}${pathAndQuery}").toURL();
+        let conn = unchecked_cast(url.openConnection() as HttpURLConnection);
+        conn.setRequestMethod("GET");
+        let code = conn.getResponseCode();
+        let bytes =
+            if (code >= 400)
+                match Object.toOption(conn.getErrorStream()) {
+                    case Some(err) => readStreamBytes(err)
+                    case None => Nil
+                }
+            else
+                readStreamBytes(conn.getInputStream());
+        conn.disconnect();
+        (code, bytes)
+    } catch {
+        case _: IOException => (-1, Nil)
+    }
+
+@Test
+def testJdkLoadStaticDir(): Unit \ { Assert, IO } =
+    let files = loadStaticDir("static");
+    assertTrue(Map.memberOf("index.html", files));
+    assertTrue(Map.memberOf("style.css", files));
+    assertTrue(Map.memberOf("docs/notes.txt", files));
+    assertTrue(Map.memberOf("img/pixel.png", files));
+    assertEq(expected = 6, Map.size(files))
+
+@Test
+def testJdkLoadStaticDirMissingIsEmpty(): Unit \ { Assert, IO } =
+    assertTrue(Map.isEmpty(loadStaticDir("no-such-static-dir")))
+
+@Test
+def testJdkHttpStaticHtml(): Unit \ { Assert, IO } =
+    let (code, respBody) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendRequest(port, "GET", "/static/index.html", None, None)
+    );
+    assertEq(expected = 200, code);
+    assertTrue(String.contains(substr = "flix-web static demo", respBody))
+
+@Test
+def testJdkHttpStaticNestedFile(): Unit \ { Assert, IO } =
+    let (code, respBody) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendRequest(port, "GET", "/static/docs/notes.txt", None, None)
+    );
+    assertEq(expected = (200, "Nested static file under static/docs/notes.txt\n"), (code, respBody))
+
+@Test
+def testJdkHttpStaticMissingIs404(): Unit \ { Assert, IO } =
+    let (code, respBody) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendRequest(port, "GET", "/static/missing.html", None, None)
+    );
+    assertEq(expected = (404, "{\"error\":\"Not Found\"}"), (code, respBody))
+
+@Test
+def testJdkHttpStaticContentType(): Unit \ { Assert, IO } =
+    let (code, ct) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendForHeader(port, "GET", "/static/style.css", "Content-Type")
+    );
+    assertEq(expected = (200, "text/css; charset=utf-8"), (code, ct))
+
+@Test
+def testJdkHttpStaticPngIsByteExact(): Unit \ { Assert, IO } =
+    let expected = Vector.toList(Array.toVector(Files.readAllBytes(Paths.get("static/img/pixel.png"))));
+    let (code, bytes) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendRequestBytes(port, "/static/img/pixel.png")
+    );
+    assertEq(expected = (200, expected), (code, bytes))
+
+@Test
+def testJdkHttpStaticTraversalIs404(): Unit \ { Assert, IO } =
+    let (code, _) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendRequest(port, "GET", "/static/../flix.toml", None, None)
+    );
+    assertEq(expected = 404, code);
+    let (encodedCode, _) = withTestServer(appWith(loadStaticDir("static")), port ->
+        sendRequest(port, "GET", "/static/%2e%2e/flix.toml", None, None)
+    );
+    assertEq(expected = 404, encodedCode)
+
+@Test
+def testJdkHttpStaticEmptyAppIs404(): Unit \ { Assert, IO } =
+    // app() has no static files, so the /static/* route only 404s.
+    let (code, _) = withTestServer(app(), port ->
+        sendRequest(port, "GET", "/static/index.html", None, None)
+    );
+    assertEq(expected = 404, code)

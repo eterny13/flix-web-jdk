@@ -6,17 +6,22 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.PrintStream
 import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
 import java.util.Iterator
 import java.util.Objects
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.stream.Stream
 
-use core::Web.App.app
+use core::Web.App.appWith
 use core::Web.Method.{Method, fromString}
 use core::Web.Request.{Request, mk, parseQuery, withHeaders}
 use core::Web.Response.{Response, status, contentType, body}
-use core::Web.Response.{headers => responseHeaders}
+use core::Web.Response.{bodyBytes, headers => responseHeaders}
 use core::Web.Route.{Route, router}
+use core::Web.StaticFile.{StaticFiles, file, contentType => staticContentType}
 
 /// Adapter boundary: converts a Java HttpExchange into a Flix
 /// Request (from the core package), runs the pure router, and
@@ -36,17 +41,34 @@ def respond(exchange: HttpExchange, res: Response): Unit \ IO =
             exchange.close()
         } else {
             out.set("Content-Type", contentType(res));
-            // Content-Length must be the UTF-8 byte length, not the
-            // character count: String.length("あ") is 1 but its UTF-8
-            // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
-            let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
-            exchange.sendResponseHeaders(status(res), byteLength);
-            let stream = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
-            stream.print(body(res));
-            stream.close()
+            match bodyBytes(res) {
+                case Some(bs) =>
+                    // Raw bytes (static images, fonts, ...): write them
+                    // as-is. Content-Length is the byte count itself.
+                    respondBinary(exchange, status(res), bs)
+                case None =>
+                    // Content-Length must be the UTF-8 byte length, not the
+                    // character count: String.length("あ") is 1 but its UTF-8
+                    // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
+                    let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
+                    exchange.sendResponseHeaders(status(res), byteLength);
+                    let stream = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
+                    stream.print(body(res));
+                    stream.close()
+            }
         }
     } catch {
         case _: IOException => println("Failed to write response")
+    }
+
+/// Writes `bs` as the response body with the given status.
+def respondBinary(exchange: HttpExchange, resStatus: Int32, bs: List[Int8]): Unit \ IO =
+    region rc {
+        let arr = List.toArray(rc, bs);
+        exchange.sendResponseHeaders(resStatus, Int32.toInt64(Array.length(arr)));
+        let stream = exchange.getResponseBody();
+        stream.write(arr);
+        stream.close()
     }
 
 /// True for statuses that must not have a response body.
@@ -142,6 +164,49 @@ def appHandlerWithLimit(limit: Int32, routes: List[Route]): HttpHandler \ IO = n
         println(formatLog(methodName, path, status(res)))
 }
 
+/// Reads every regular file under the directory `rootName` into an
+/// in-memory static file table. Keys are relative paths with "/"
+/// separators, e.g. "index.html" or "img/logo.png". Symbolic links are
+/// skipped, so the table never points outside the directory. A missing
+/// or unreadable directory gives an empty table, so every request 404s.
+def loadStaticDir(rootName: String): StaticFiles \ IO =
+    let root = Paths.get(rootName);
+    if (not Files.isDirectory(root))
+        Map.empty()
+    else
+        try {
+            let stream: Stream[Path] = Files.walk(root);
+            let it: Iterator[Path] = stream.iterator();
+            let files = collectStaticFiles(root, it, Map.empty());
+            stream.close();
+            files
+        } catch {
+            case _: IOException => Map.empty()
+        }
+
+def collectStaticFiles(root: Path, it: Iterator[Path], acc: StaticFiles): StaticFiles \ IO =
+    if (it.hasNext()) {
+        let p = it.next();
+        if (Files.isRegularFile(p) and not Files.isSymbolicLink(p)) {
+            let rel = relativeKey(root.relativize(p));
+            let bytes = Vector.toList(Array.toVector(Files.readAllBytes(p)));
+            collectStaticFiles(root, it, Map.insert(rel, file(staticContentType(rel), bytes), acc))
+        } else
+            collectStaticFiles(root, it, acc)
+    } else
+        acc
+
+/// Renders a relative Java Path as a "/"-separated key, independent of
+/// the platform path separator (so keys are stable on Windows too).
+def relativeKey(p: Path): String \ IO =
+    List.join("/", pathNames(p, 0, p.getNameCount(), Nil))
+
+def pathNames(p: Path, i: Int32, n: Int32, acc: List[String]): List[String] \ IO =
+    if (i >= n)
+        List.reverse(acc)
+    else
+        pathNames(p, i + 1, n, p.getName(i).toString() :: acc)
+
 /// Starts the JDK HttpServer on `port` with the given routes
 /// and blocks forever. This is the Ktor `embeddedServer` slot:
 /// swapping the engine means replacing this function only.
@@ -157,4 +222,4 @@ def serve(port: Int32, routes: List[Route]): Unit \ IO =
     latch.await()
 
 def main(): Unit \ IO =
-    serve(8080, app())
+    serve(8080, appWith(loadStaticDir("static")))

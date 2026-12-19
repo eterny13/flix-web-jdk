@@ -1,6 +1,6 @@
 [lock]
 version = 1
 
-[packages."github:eterny13/flix-web-core"."0.5.0"]
-toml    = "sha256:e2db136ba16fc731e3b8aba79ed5048a050cdba693ad3b61398e7da8a2eda45d"
-fpkg    = "sha256:ec5a02696c35eb44e762ca95117b1b29301db4f2b6b625ad5e06108db2a2ed00"
+[packages."github:eterny13/flix-web-core"."0.6.0"]
+toml    = "sha256:ecaffd93af18ab5f94095f3dcfce450056fe0f69fcefb94c74e26ff789d27735"
+fpkg    = "sha256:2a97e52f0eb582d272cc1c0f802ecb3cacfe715e521bf2593fb3b62aba631bd2"
