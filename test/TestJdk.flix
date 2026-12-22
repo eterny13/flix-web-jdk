@@ -14,7 +14,7 @@ use core::Web.App.{app, appWith, handle}
 use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders, queryParam}
 use core::Web.Request.{body => requestBody}
-use core::Web.Response.{Response, body, ok, status, withHeader}
+use core::Web.Response.{Response, body, ok, status, withHeader, mk => mkResponse}
 use core::Web.Route.{Route, get, post, head => headRoute}
 use core::Web.Cors.{apply => corsApply, defaultConfig => corsDefaultConfig, withAllowOrigins => corsWithAllowOrigins}
 
@@ -630,3 +630,9 @@ def testJdkHttpEmptyAndMissingQuery(): Unit \ { Assert, IO } =
         let emptyQuery = sendRequest(port, "GET", "/search?", None, None);
         (noQuery, emptyQuery));
     assertEq(expected = ((200, "Search: (empty)"), (200, "Search: (empty)")), results)
+
+@Test
+def testJdkHttpResetContentOmitsBody(): Unit \ { Assert, IO } =
+    let routes = get("/reset", _ -> mkResponse(205, "text/plain; charset=utf-8", "ignored")) :: Nil;
+    let (code, _, text) = withTestServer(routes, port -> rawRequest(port, "GET", "/reset", Nil, None));
+    assertEq(expected = (205, ""), (code, text))

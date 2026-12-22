@@ -35,7 +35,7 @@ def respond(exchange: HttpExchange, res: Response): Unit \ IO =
         // is set from `contentType` below.
         List.forEach(match (name, values) -> List.forEach(v -> out.add(name, v), values), Map.toList(responseHeaders(res)));
         if (hasNoBody(status(res))) {
-            // 1xx / 204 / 304 must not carry a body or a Content-Type;
+            // 1xx / 204 / 205 / 304 must not carry a body.
             // length -1 tells the JDK server to send no body at all.
             exchange.sendResponseHeaders(status(res), -1i64);
             exchange.close()
@@ -80,7 +80,7 @@ def respondBinary(exchange: HttpExchange, resStatus: Int32, bs: List[Int8]): Uni
 
 /// True for statuses that must not have a response body.
 def hasNoBody(code: Int32): Bool =
-    code < 200 or code == 204 or code == 304
+    code < 200 or code == 204 or code == 205 or code == 304
 
 /// Default request body limit: 1 MiB.
 def defaultMaxBodyBytes(): Int32 = 1048576
@@ -216,16 +216,24 @@ def pathNames(p: Path, i: Int32, n: Int32, acc: List[String]): List[String] \ IO
 /// Starts the JDK HttpServer on `port` with the given routes
 /// and blocks forever. This is the Ktor `embeddedServer` slot:
 /// swapping the engine means replacing this function only.
-def serve(port: Int32, routes: List[Route]): Unit \ IO =
-    let server = HttpServer.create(new InetSocketAddress(port), 0);
+pub def serve(port: Int32, routes: List[Route]): Unit \ IO =
+    serveAt(new InetSocketAddress(port), routes)
+
+/// Like serve, but binds to the given host (e.g. 127.0.0.1).
+pub def serveOn(host: String, port: Int32, routes: List[Route]): Unit \ IO =
+    serveAt(new InetSocketAddress(host, port), routes)
+
+def serveAt(address: InetSocketAddress, routes: List[Route]): Unit \ IO =
+    let server = HttpServer.create(address, 0);
     server.createContext("/", appHandler(routes));
     server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
     server.start();
-    println("Listening on http://localhost:${port}/ (Ctrl-C to stop)");
+    println("Listening on port ${server.getAddress().getPort()} (Ctrl-C to stop)");
     // Virtual threads are daemon threads, so the JVM would exit as soon
     // as main returns. Block main forever; Ctrl-C terminates the process.
     let latch = new CountDownLatch(1);
     latch.await()
 
-def main(): Unit \ IO =
+/// Standalone demonstration entry point.
+pub def main(): Unit \ IO =
     serve(8080, appWith(loadStaticDir("static")))
