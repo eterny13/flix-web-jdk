@@ -2,10 +2,16 @@
 
 The JDK `HttpServer` adapter for `flix-web-core`. All Java interop is confined here. Routing decisions are made by the core (`router`).
 
+## 0.6.1
+
+Preserves literal question marks and all subsequent parameters in an HTTP
+query string. Encoded delimiters and UTF-8 continue to be decoded once by
+core 0.7.0. No core upgrade is needed.
+
 ## What's included
 
 - `Main.flix` — `serve(port, routes)` / `appHandler` / `toRequest` / `readBody` / `readHeaders` / `formatLog` / `respond` / `loadStaticDir`. `main` is `serve(8080, appWith(loadStaticDir("static")))`: it reads `static/` into memory once at startup, writes text and binary response bodies (raw bytes for PNGs etc.), omits the body on HEAD while keeping status and headers, reads the UTF-8 request body, forwards request headers, and logs one line per request (`METHOD /path -> status`).
-- `test/TestJdk.flix` — 41 tests covering core routing, log formatting, query decoding, header passing, static directory loading (relative keys, missing directory, symlink-free walk), static serving (content types, 404, traversal, byte-exact PNG, ETag/304, ranges), cookies, forms, redirects, HEAD, CORS preflight, and live JDK `HttpServer` request/response behavior.
+- `test/TestJdk.flix` — 44 tests covering core routing, log formatting, query decoding, header passing, static directory loading (relative keys, missing directory, symlink-free walk), static serving (content types, 404, traversal, byte-exact PNG, ETag/304, ranges), cookies, forms, redirects, HEAD, CORS preflight, and live JDK `HttpServer` request/response behavior.
 - `static/` — the demo assets (`index.html`, `style.css`, `app.js`, `hello.txt`, `docs/notes.txt`, `img/pixel.png`).
 
 ## Dependencies
@@ -25,7 +31,7 @@ Flix dependencies only support packages published on GitHub; there are no local-
 
 ```sh
 java -jar flix.jar check
-java -jar flix.jar test        # 41 tests
+java -jar flix.jar test        # 44 tests
 java -jar flix.jar run         # starts at http://localhost:8080/
 # GET /static/index.html serves static/index.html (and css/js/png/nested files).
 # Files are read at startup; restart after changing them.

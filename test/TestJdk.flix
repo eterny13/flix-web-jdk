@@ -12,7 +12,7 @@ import java.nio.file.Paths
 use Assert.{assertEq, assertTrue}
 use core::Web.App.{app, appWith, handle}
 use core::Web.Method.{Method, Get, Post}
-use core::Web.Request.{Request, header, mk, parseQuery, withHeaders}
+use core::Web.Request.{Request, header, mk, parseQuery, withHeaders, queryParam}
 use core::Web.Request.{body => requestBody}
 use core::Web.Response.{Response, body, ok, status, withHeader}
 use core::Web.Route.{Route, get, post, head => headRoute}
@@ -604,3 +604,29 @@ def testJdkHttpHeadStatic(): Unit \ { Assert, IO } =
     ));
     assertEq(expected = (200, ""), (code, respBody));
     assertEq(expected = (200, "text/plain; charset=utf-8"), (hcode, ct))
+
+@Test
+def testJdkHttpPreservesQuestionMarksInQuery(): Unit \ { Assert, IO } =
+    let routes = get("/params", req ->
+        let q = Option.getWithDefault("", queryParam("q", req));
+        let lang = Option.getWithDefault("", queryParam("lang", req));
+        ok(q + "|" + lang)) :: Nil;
+    let res = withTestServer(routes, port ->
+        rawRequest(port, "GET", "/params?q=where?now??&lang=ja", Nil, None));
+    match res {
+        case (code, _, text) => assertEq(expected = (200, "where?now??|ja"), (code, text))
+    }
+
+@Test
+def testJdkHttpDecodesEncodedQueryOnlyOnce(): Unit \ { Assert, IO } =
+    let result = withTestServer(app(), port ->
+        sendRequest(port, "GET", "/search?q=%E6%97%A5%E6%9C%AC%3F%26%3D%252F", None, None));
+    assertEq(expected = (200, "Search: 日本?&=%2F"), result)
+
+@Test
+def testJdkHttpEmptyAndMissingQuery(): Unit \ { Assert, IO } =
+    let results = withTestServer(app(), port ->
+        let noQuery = sendRequest(port, "GET", "/search", None, None);
+        let emptyQuery = sendRequest(port, "GET", "/search?", None, None);
+        (noQuery, emptyQuery));
+    assertEq(expected = ((200, "Search: (empty)"), (200, "Search: (empty)")), results)

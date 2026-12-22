@@ -132,15 +132,14 @@ def collectValues(reqHeaders: Headers, name: String, i: Int32, n: Int32): List[S
 
 /// Builds a Flix Request from a Java exchange, or None if the body
 /// exceeds `limit` bytes.
-/// The query string is taken from the raw URI text so that a
-/// missing query never has to go through a Java null.
+/// Use the URI's raw query so literal question marks are preserved and
+/// encoded delimiters are decoded only by the core query parser.
 def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Option[Request] \ IO =
     let uri = exchange.getRequestURI();
     let path = uri.getPath();
-    let raw = uri.toString();
-    let qs = match String.splitOn(substr = "?", raw) {
-        case _ :: q :: _ => parseQuery(q)
-        case _ => Map.empty()
+    let qs = match Object.toOption(uri.getRawQuery()) {
+        case Some(raw) => parseQuery(raw)
+        case None => Map.empty()
     };
     match readBody(exchange, limit) {
         case None => None

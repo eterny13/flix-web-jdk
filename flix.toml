@@ -1,5 +1,5 @@
 [package]
-version = "0.6.0"
+version = "0.6.1"
 flix = "0.81.0"
 repository = "github:eterny13/flix-web-jdk"
 
