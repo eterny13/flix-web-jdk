@@ -14,7 +14,7 @@ use core::Web.App.{app, appWith, handle}
 use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders, queryParam}
 use core::Web.Request.{body => requestBody}
-use core::Web.Response.{Response, body, ok, status, withHeader, mk => mkResponse}
+use core::Web.Response.{Response, body, ok, status, withHeader, addHeader, binary, mk => mkResponse}
 use core::Web.Route.{Route, get, post, head => headRoute}
 use core::Web.Cors.{apply => corsApply, defaultConfig => corsDefaultConfig, withAllowOrigins => corsWithAllowOrigins}
 
@@ -85,27 +85,45 @@ def rawRequest(
             case None => ""
         };
         let bodyHeaders = match reqBody {
-            case Some(b) => ("Content-Length", "${String.length(b)}") :: Nil
+            case Some(b) => ("Content-Length", "${Vector.length(String.toBytes(b))}") :: Nil
             case None => Nil
         };
         let allHeaders = ("Host", "127.0.0.1:${port}") :: ("Connection", "close") :: List.append(reqHeaders, bodyHeaders);
         let lines = List.map(match (k, v) -> "${k}: ${v}\r\n", allHeaders);
         let reqText = "${method} ${pathAndQuery} HTTP/1.1\r\n" + List.join("", lines) + "\r\n" + bodyStr;
-        let socket = new Socket("127.0.0.1", port);
-        let out = socket.getOutputStream();
-        region rc {
-            let arr = Vector.toArray(rc, String.toBytes(reqText));
-            out.write(arr)
-        };
-        out.flush();
-        let input = socket.getInputStream();
-        let rawBytes = input.readAllBytes();
-        input.close();
-        out.close();
-        socket.close();
-        parseRawResponse(String.fromBytes(Array.toVector(rawBytes)))
+        match rawWire(port, reqText) {
+            case Some(raw) => parseRawResponse(raw)
+            case None => (-1, Map.empty(), "IOException")
+        }
     } catch {
         case _: IOException => (-1, Map.empty(), "IOException")
+    }
+
+/// Read the complete response(s) for a request sequence ending with
+/// Connection: close, preserving exact wire framing. A timeout or any
+/// socket I/O failure returns None so withTestServer can stop its server
+/// before the caller asserts. Close the socket on failure as well.
+def rawWire(port: Int32, reqText: String): Option[String] \ IO =
+    try {
+        let socket = new Socket("127.0.0.1", port);
+        let result = try {
+            socket.setSoTimeout(5000);
+            let out = socket.getOutputStream();
+            region rc {
+                let arr = Vector.toArray(rc, String.toBytes(reqText));
+                out.write(arr)
+            };
+            out.flush();
+            let input = socket.getInputStream();
+            let rawBytes = input.readAllBytes();
+            Some(String.fromBytes(Array.toVector(rawBytes)))
+        } catch {
+            case _: IOException => None
+        };
+        socket.close();
+        result
+    } catch {
+        case _: IOException => None
     }
 
 def sendRequest(
@@ -636,3 +654,124 @@ def testJdkHttpResetContentOmitsBody(): Unit \ { Assert, IO } =
     let routes = get("/reset", _ -> mkResponse(205, "text/plain; charset=utf-8", "ignored")) :: Nil;
     let (code, _, text) = withTestServer(routes, port -> rawRequest(port, "GET", "/reset", Nil, None));
     assertEq(expected = (205, ""), (code, text))
+
+
+// Raw socket checks distinguish actual wire bodies from what HTTP clients
+// suppress for HEAD or status codes that do not permit content.
+def withBadFraming(res: Response): Response =
+    withHeader("tRaNsFeR-eNcOdInG", "chunked",
+        withHeader("cOnTeNt-LeNgTh", "999", res))
+
+@Test
+def testJdkHttpTextOwnsFraming(): Unit \ { Assert, IO } =
+    let routes = get("/text", _ -> withBadFraming(ok("日本語"))) :: Nil;
+    let (code, hs, wire) = withTestServer(routes, port -> rawRequest(port, "GET", "/text", Nil, None));
+    assertEq(expected = (200, "日本語"), (code, wire));
+    assertEq(expected = Some("9" :: Nil), Map.get("content-length", hs));
+    assertEq(expected = "none", rawHeader("Transfer-Encoding", hs))
+
+@Test
+def testJdkHttpEmptyResponsesUseZeroLength(): Unit \ { Assert, IO } =
+    let routes =
+        get("/text", _ -> withBadFraming(ok(""))) ::
+        get("/binary", _ -> withBadFraming(binary("application/octet-stream", Nil))) :: Nil;
+    let ((c1, h1, b1), (c2, h2, b2)) = withTestServer(routes, port -> (
+        rawRequest(port, "GET", "/text", Nil, None),
+        rawRequest(port, "GET", "/binary", Nil, None)
+    ));
+    assertEq(expected = (200, "0", "none", ""), (c1, rawHeader("Content-Length", h1), rawHeader("Transfer-Encoding", h1), b1));
+    assertEq(expected = (200, "0", "none", ""), (c2, rawHeader("Content-Length", h2), rawHeader("Transfer-Encoding", h2), b2));
+    assertEq(expected = (Some("0" :: Nil), Some("0" :: Nil)), (Map.get("content-length", h1), Map.get("content-length", h2)))
+
+@Test
+def testJdkHttpHeadTextAndBinaryLength(): Unit \ { Assert, IO } =
+    let routes =
+        get("/text", _ -> withBadFraming(ok("日本語"))) ::
+        get("/binary", _ -> withBadFraming(binary("application/octet-stream", 1i8 :: 2i8 :: 3i8 :: Nil))) :: Nil;
+    let ((c1, h1, b1), (c2, h2, b2)) = withTestServer(routes, port -> (
+        rawRequest(port, "HEAD", "/text", Nil, None),
+        rawRequest(port, "HEAD", "/binary", Nil, None)
+    ));
+    assertEq(expected = (200, "9", "none", ""), (c1, rawHeader("Content-Length", h1), rawHeader("Transfer-Encoding", h1), b1));
+    assertEq(expected = (200, "3", "none", ""), (c2, rawHeader("Content-Length", h2), rawHeader("Transfer-Encoding", h2), b2));
+    assertEq(expected = (Some("9" :: Nil), Some("3" :: Nil)), (Map.get("content-length", h1), Map.get("content-length", h2)))
+
+@Test
+def testJdkHttpHeadExplicitLengthMetadata(): Unit \ { Assert, IO } =
+    let routes =
+        headRoute("/known", _ -> withHeader("Content-Length", "123", ok(""))) ::
+        headRoute("/unknown", _ -> ok("")) ::
+        headRoute("/invalid", _ -> withHeader("Content-Length", "-1", ok(""))) ::
+        headRoute("/multiple", _ -> addHeader("Content-length", "12", withHeader("Content-Length", "123", ok("")))) :: Nil;
+    let ((_, h1, b1), (_, h2, b2), (_, h3, b3), (_, h4, b4)) = withTestServer(routes, port -> (
+        rawRequest(port, "HEAD", "/known", Nil, None),
+        rawRequest(port, "HEAD", "/unknown", Nil, None),
+        rawRequest(port, "HEAD", "/invalid", Nil, None),
+        rawRequest(port, "HEAD", "/multiple", Nil, None)
+    ));
+    assertEq(expected = ("123", "none", "none", "none"), (rawHeader("Content-Length", h1), rawHeader("Content-Length", h2), rawHeader("Content-Length", h3), rawHeader("Content-Length", h4)));
+    assertEq(expected = ("", "", "", ""), (b1, b2, b3, b4));
+    assertEq(expected = (Some("123" :: Nil), None, None, None), (Map.get("content-length", h1), Map.get("content-length", h2), Map.get("content-length", h3), Map.get("content-length", h4)))
+
+@Test
+def testJdkHttpNoContentFraming(): Unit \ { Assert, IO } =
+    let routes =
+        get("/nocontent", _ -> withBadFraming(mkResponse(204, "text/plain", "ignored"))) ::
+        get("/reset", _ -> withBadFraming(mkResponse(205, "text/plain", "ignored"))) ::
+        get("/notmodified", _ -> withHeader("Transfer-Encoding", "chunked", mkResponse(304, "text/plain", ""))) ::
+        get("/notmodified-known", _ -> withBadFraming(mkResponse(304, "text/plain", ""))) :: Nil;
+    let ((c1, h1, b1), (c2, h2, b2), (c3, h3, b3), (c4, h4, b4), (c5, h5, b5)) = withTestServer(routes, port -> (
+        rawRequest(port, "GET", "/nocontent", Nil, None),
+        rawRequest(port, "GET", "/reset", Nil, None),
+        rawRequest(port, "GET", "/notmodified", Nil, None),
+        rawRequest(port, "GET", "/notmodified-known", Nil, None),
+        rawRequest(port, "HEAD", "/reset", Nil, None)
+    ));
+    assertEq(expected = (204, "none", "none", ""), (c1, rawHeader("Content-Length", h1), rawHeader("Transfer-Encoding", h1), b1));
+    assertEq(expected = (205, "0", "none", ""), (c2, rawHeader("Content-Length", h2), rawHeader("Transfer-Encoding", h2), b2));
+    assertEq(expected = (304, "none", "none", ""), (c3, rawHeader("Content-Length", h3), rawHeader("Transfer-Encoding", h3), b3));
+    assertEq(expected = (304, "999", "none", ""), (c4, rawHeader("Content-Length", h4), rawHeader("Transfer-Encoding", h4), b4));
+    assertEq(expected = (205, "0", "none", ""), (c5, rawHeader("Content-Length", h5), rawHeader("Transfer-Encoding", h5), b5))
+
+
+@Test
+def testJdkSuppliedLengthAcceptsOnlySingleAsciiDecimal(): Unit \ Assert =
+    let valid = value -> suppliedLength(withHeader("cOnTeNt-LeNgTh", value, ok("")));
+    assertEq(expected = Some(0i64), valid("0"));
+    assertEq(expected = Some(123i64), valid("00123"));
+    assertEq(expected = Some(9223372036854775807i64), valid("9223372036854775807"));
+    assertEq(expected = List.repeat(8, None),
+        List.map(valid, "" :: "-1" :: "+1" :: " 1" :: "1, 1" :: "1.0" :: "１" :: "9223372036854775808" :: Nil));
+    assertEq(expected = None, suppliedLength(addHeader("CONTENT-LENGTH", "12", withHeader("Content-Length", "12", ok("")))))
+
+@Test
+def testJdkHttpHeadFramingOnPersistentConnection(): Unit \ { Assert, IO } =
+    let routes = get("/text", _ -> withBadFraming(ok("日本語"))) :: Nil;
+    let result = withTestServer(routes, port ->
+        rawWire(port,
+            "HEAD /text HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n" +
+            "GET /text HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"));
+    assertTrue(not Option.isEmpty(result));
+    let raw = Option.getWithDefault("", result);
+    match String.splitOn(substr = "\r\n\r\n", raw) {
+        case headHeaders :: getHeaders :: text :: Nil =>
+            let (hcode, hhs, hbody) = parseRawResponse(headHeaders + "\r\n\r\n");
+            let (gcode, ghs, gbody) = parseRawResponse(getHeaders + "\r\n\r\n" + text);
+            assertEq(expected = (200, Some("9" :: Nil), None, ""), (hcode, Map.get("content-length", hhs), Map.get("transfer-encoding", hhs), hbody));
+            assertEq(expected = (200, Some("9" :: Nil), None, "日本語"), (gcode, Map.get("content-length", ghs), Map.get("transfer-encoding", ghs), gbody))
+        case _ => assertTrue(false)
+    }
+
+
+@Test
+def testJdkHttpBinaryFramingPreservesOtherHeaders(): Unit \ { Assert, IO } =
+    let routes = get("/binary", _ ->
+        withBadFraming(addHeader("Set-cookie", "second=2",
+            withHeader("Set-Cookie", "first=1",
+                binary("application/octet-stream", 65i8 :: 66i8 :: 67i8 :: Nil))))) :: Nil;
+    let (code, hs, wire) = withTestServer(routes, port -> rawRequest(port, "GET", "/binary", Nil, None));
+    assertEq(expected = (200, "ABC"), (code, wire));
+    assertEq(expected = Some("3" :: Nil), Map.get("content-length", hs));
+    assertEq(expected = None, Map.get("transfer-encoding", hs));
+    assertEq(expected = Some("application/octet-stream" :: Nil), Map.get("content-type", hs));
+    assertEq(expected = Some("first=1" :: "second=2" :: Nil), Map.get("set-cookie", hs))

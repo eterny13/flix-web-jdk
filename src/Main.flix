@@ -4,7 +4,6 @@ import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.io.InputStream
-import java.io.PrintStream
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
@@ -31,51 +30,106 @@ use core::Web.StaticFile.{StaticFiles, file, contentType => staticContentType}
 def respond(exchange: HttpExchange, res: Response): Unit \ IO =
     try {
         let out: Headers = exchange.getResponseHeaders();
-        // Extra headers from the Response (Allow, Location, ...). Content-Type
-        // is set from `contentType` below.
-        List.forEach(match (name, values) -> List.forEach(v -> out.add(name, v), values), Map.toList(responseHeaders(res)));
-        if (hasNoBody(status(res))) {
-            // 1xx / 204 / 205 / 304 must not carry a body.
-            // length -1 tells the JDK server to send no body at all.
-            exchange.sendResponseHeaders(status(res), -1i64);
+        // The transport owns framing. An application-provided Transfer-
+        // Encoding or contradictory Content-Length could make a client
+        // misinterpret the response body (including the next response).
+        List.forEach(match (name, values) ->
+            if (isFramingHeader(name))
+                ()
+            else
+                List.forEach(v -> out.add(name, v), values), Map.toList(responseHeaders(res)));
+        let code = status(res);
+        if (hasNoBody(code)) {
+            // 1xx / 204 / 205 / 304 cannot carry a body. Only 304 can
+            // carry explicit representation-length metadata; 205 has length 0.
+            if (code == 304)
+                writeLengthMetadata(out, suppliedLength(res))
+            else if (code == 205)
+                out.set("Content-Length", "0")
+            else
+                ();
+            exchange.sendResponseHeaders(code, -1i64);
             exchange.close()
         } else {
             out.set("Content-Type", contentType(res));
             if (exchange.getRequestMethod() == "HEAD") {
-                // HEAD has the same status and headers as GET but never a
-                // body; the JDK server would reject writes with length -1.
-                exchange.sendResponseHeaders(status(res), -1i64);
+                // HEAD must send no content. Set metadata manually because
+                // HttpServer does not infer Content-Length from a HEAD body.
+                writeLengthMetadata(out, headLength(res));
+                exchange.sendResponseHeaders(code, -1i64);
                 exchange.close()
-            } else {
-                match bodyBytes(res) {
-                    case Some(bs) =>
-                        // Raw bytes (static images, fonts, ...): write them
-                        // as-is. Content-Length is the byte count itself.
-                        respondBinary(exchange, status(res), bs)
-                    case None =>
-                        // Content-Length must be the UTF-8 byte length, not the
-                        // character count: String.length("あ") is 1 but its UTF-8
-                        // form is 3 bytes. String.toBytes returns the UTF-8 bytes.
-                        let byteLength = Int32.toInt64(Vector.length(String.toBytes(body(res))));
-                        exchange.sendResponseHeaders(status(res), byteLength);
-                        let stream = new PrintStream(exchange.getResponseBody(), true, "UTF-8");
-                        stream.print(body(res));
-                        stream.close()
-                }
-            }
+            } else
+                respondBody(exchange, res)
         }
     } catch {
-        case _: IOException => println("Failed to write response")
+        case _: IOException =>
+            exchange.close();
+            println("Failed to write response")
     }
 
-/// Writes `bs` as the response body with the given status.
-def respondBinary(exchange: HttpExchange, resStatus: Int32, bs: List[Int8]): Unit \ IO =
+def isFramingHeader(name: String): Bool =
+    let lower = String.toLowerCase(name);
+    lower == "content-length" or lower == "transfer-encoding"
+
+/// HEAD/304 may carry Content-Length metadata for a corresponding GET/200.
+/// Only a single nonnegative ASCII decimal that fits Int64 is accepted.
+/// Ordinary response bodies always use the adapter's measured byte length.
+def suppliedLength(res: Response): Option[Int64] =
+    let values = List.foldLeft((acc, kv) -> match kv {
+        case (name, vs) =>
+            if (String.toLowerCase(name) == "content-length")
+                List.append(acc, vs)
+            else
+                acc
+    }, Nil, Map.toList(responseHeaders(res)));
+    match values {
+        case value :: Nil =>
+            if (not String.isEmpty(value) and
+                not List.exists(b -> b < 48i8 or b > 57i8, Vector.toList(String.toBytes(value))))
+                Int64.fromString(value)
+            else
+                None
+        case _ => None
+    }
+
+/// A materialized representation supplies its actual UTF-8/binary length.
+/// For an empty text body (e.g. an explicit HEAD handler with no
+/// representation), use validated metadata if supplied, otherwise omit.
+def headLength(res: Response): Option[Int64] =
+    match bodyBytes(res) {
+        case Some(bs) => Some(Int32.toInt64(List.length(bs)))
+        case None =>
+            if (String.isEmpty(body(res)))
+                suppliedLength(res)
+            else
+                Some(Int32.toInt64(Vector.length(String.toBytes(body(res)))))
+    }
+
+def writeLengthMetadata(out: Headers, length: Option[Int64]): Unit \ IO =
+    match length {
+        case Some(n) => out.set("Content-Length", "${n}")
+        case None => ()
+    }
+
+/// Write text and binary bodies from the same exact bytes used to determine
+/// the fixed response length. A zero-length body uses -1, not HttpServer's
+/// length 0 (which selects chunked framing).
+def respondBody(exchange: HttpExchange, res: Response): Unit \ IO =
     region rc {
-        let arr = List.toArray(rc, bs);
-        exchange.sendResponseHeaders(resStatus, Int32.toInt64(Array.length(arr)));
-        let stream = exchange.getResponseBody();
-        stream.write(arr);
-        stream.close()
+        let arr = match bodyBytes(res) {
+            case Some(bs) => List.toArray(rc, bs)
+            case None => Vector.toArray(rc, String.toBytes(body(res)))
+        };
+        let n = Array.length(arr);
+        if (n == 0) {
+            exchange.sendResponseHeaders(status(res), -1i64);
+            exchange.close()
+        } else {
+            exchange.sendResponseHeaders(status(res), Int32.toInt64(n));
+            let stream = exchange.getResponseBody();
+            stream.write(arr);
+            stream.close()
+        }
     }
 
 /// True for statuses that must not have a response body.
