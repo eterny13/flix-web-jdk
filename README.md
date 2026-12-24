@@ -2,6 +2,18 @@
 
 The JDK `HttpServer` adapter for `flix-web-core`. All Java interop is confined here. Routing decisions are made by the core (`router`).
 
+## 0.8.0
+
+The adapter rejects a request-body read failure with JSON HTTP 400 rather
+than routing it as an empty body. A body above the configured byte limit
+still receives 413. Failed or oversized body reads are rejected before
+routing and close the connection; a peer that has already disconnected may
+not receive an error response. Normal empty requests and valid keep-alive
+requests are unaffected.
+
+The new `serveWithLimit` and `serveOnWithLimit` entry points accept an explicit
+request-body size limit. Existing `serve` and `serveOn` retain the 1 MiB default.
+
 ## 0.7.1
 
 The HTTP adapter owns response framing. Responses use the exact UTF-8 or
@@ -31,19 +43,26 @@ core 0.7.0. No core upgrade is needed.
   the wildcard (all local interfaces) address.
 - `serveOn(host, port, routes)` starts an HTTP server bound to the specified
   host/address. Use `"127.0.0.1"` for an IPv4 loopback-only development server.
+- `serveWithLimit(port, maxBodyBytes, routes)` and
+  `serveOnWithLimit(host, port, maxBodyBytes, routes)` (since 0.8.0) accept an
+  explicit maximum request body size in bytes. `0` accepts only empty bodies;
+  `maxBodyBytes` must be between 0 and 2147483646 inclusive, otherwise
+  `IllegalArgumentException` is thrown before address binding. Use an
+  application-appropriate limit; these APIs buffer accepted bodies, and the
+  limit is per request, not a bound on memory used by concurrent requests.
 - `main()` runs the standalone demo on port 8080 and reads the `static/`
   directory relative to the current working directory. Applications should
-  call `serve` or `serveOn` instead.
+  call `serve`, `serveOn`, or their configurable-limit variants instead.
 
-Both server functions are blocking, return `Unit` and have the `IO` effect.
+All server functions are blocking, return `Unit` and have the `IO` effect.
 Stop the server process with Ctrl-C. The route handlers themselves are pure
 `Request -> Response` functions supplied by the core package, not `IO` handlers.
 The adapter has no public server handle, programmatic shutdown, or TLS setup API.
 
 ## Quickstart: your own application
 
-Requires Java 21 and Flix 0.81.0. This example targets JDK 0.7.1 and core
-0.9.0; both GitHub package releases must be available to resolve these
+Requires Java 21 and Flix 0.81.0. This example targets JDK 0.8.0 and core
+0.9.1; both GitHub package releases must be available to resolve these
 dependencies. Declare core explicitly to use route groups and typed query
 helpers, and mount core as `plain` and the JDK adapter as `unrestricted`.
 
@@ -55,8 +74,8 @@ version = "0.1.0"
 flix = "0.81.0"
 
 [dependencies]
-"github:eterny13/flix-web-core" = { version = "0.9.0", mount = "core", security = "plain" }
-"github:eterny13/flix-web-jdk" = { version = "0.7.1", mount = "jdk", security = "unrestricted" }
+"github:eterny13/flix-web-core" = { version = "0.9.1", mount = "core", security = "plain" }
+"github:eterny13/flix-web-jdk" = { version = "0.8.0", mount = "jdk", security = "unrestricted" }
 ```
 
 `src/Main.flix`:
@@ -107,7 +126,7 @@ curl -i 'http://127.0.0.1:8080/api/products?limit=abc' # 400, JSON error
   The adapter writes UTF-8 text or binary response bodies, omits the body on
   HEAD, reads request bodies and headers, and logs one access line per
   request (`METHOD /path -> status`). The demo loads static files at startup.
-- `test/TestJdk.flix` — 53 tests covering routing, logs, query decoding, headers, static
+- `test/TestJdk.flix` — tests covering routing, logs, query decoding, headers, static
   files, cookies, forms, redirects, HEAD, CORS preflight and live HTTP behavior.
 - `static/` — assets included in the demo (`index.html`, `style.css`, `app.js`,
   `hello.txt`, `docs/notes.txt`, `img/pixel.png`).
@@ -121,7 +140,7 @@ curl -i 'http://127.0.0.1:8080/api/products?limit=abc' # 400, JSON error
 
 This is the adapter's own dependency declaration. Its standalone checks
 continue to use the released core 0.7.0. Consumer applications can explicitly
-declare core 0.9.0 as shown above to use newer core APIs such as route groups
+declare core 0.9.1 as shown above to use newer core APIs such as route groups
 and typed query helpers.
 The core package remains pure regardless of which server binds its routes.
 Flix dependencies are published on GitHub; there are no local-path dependencies.
@@ -139,7 +158,7 @@ boundary that the source-assembly and standalone tests do not cover.
 
 ```sh
 java -jar /path/to/flix.jar check
-java -jar /path/to/flix.jar test # 53 tests
+java -jar /path/to/flix.jar test
 java -jar /path/to/flix.jar run # starts on port 8080
 # GET /static/index.html serves static/index.html (and css/js/png/nested files).
 # Files are read at startup; restart after changing them.
@@ -148,7 +167,18 @@ java -jar /path/to/flix.jar run # starts on port 8080
 ## Limitations
 
 - All request headers are forwarded into `Request.headers` (Step 6). Names keep the casing Java reports (e.g. `Content-type`); `Request.header` is case-insensitive.
-- The request body is limited to 1 MiB; a larger body gets `413` with `{"error":"payload too large"}` before routing. The limit is read with `readNBytes(limit + 1)`, so oversized bodies are never fully buffered.
+- The request body limit is 1 MiB by default, or an explicit per-request
+  byte count when using a configurable entry point. The adapter buffers at
+  most `limit + 1` bytes for size detection; a larger body gets `413` with
+  `{"error":"payload too large"}` before routing. A failed or truncated body
+  read gets `400` with `{"error":"invalid request body"}` when the transport
+  can respond; the adapter does not call the route handler on either failure,
+  and the response requests `Connection: close` rather than reusing it.
+  Java's server owns connection cleanup and may drain unread request bytes
+  after sending the rejection; neither the byte limit nor the close request
+  bounds read/drain duration. Valid empty bodies still reach the handler.
+  The configurable limit does not add streaming, a request read deadline,
+  slow-client protection, or an aggregate memory/concurrency cap.
 - In the bundled demo, static files are loaded into memory at startup. Symlinks are skipped, and a request path only matches an exact key from that walk, so traversal cannot escape the directory even before `safeRelativePath` rejects `..`. Changes on disk need a restart. With the standalone adapter's minimum core 0.7.0 dependency, static responses include a deterministic ETag and support `If-None-Match` (304) and single byte ranges (206/416); `If-Modified-Since` / `If-Range` and multi-range requests are not handled by that core version. Consumers can select a newer compatible core for additional static-file features.
 - Response headers from `Response.headers` (e.g. `Allow`, `X-Content-Type-Options`, multiple `Set-Cookie` values) are forwarded to the Java exchange. The adapter owns `Transfer-Encoding` and `Content-Length`: user-supplied framing headers are filtered case-insensitively, and regular responses are framed using the actual UTF-8/binary byte count (zero for empty responses).
 - HEAD never transmits a body. A nonempty text or materialized binary body represents the hypothetical GET representation and supplies its byte length. A handler that deliberately returns empty text for HEAD may supply a single ASCII-decimal, nonnegative `Content-Length` up to Int64 max as metadata; otherwise the adapter omits the length. It is the handler's responsibility that metadata (or any represented body) matches the corresponding GET response.

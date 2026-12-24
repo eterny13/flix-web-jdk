@@ -2,6 +2,7 @@ import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.io.InputStream
 import java.io.PrintStream
+import java.lang.IllegalArgumentException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -104,6 +105,11 @@ def rawRequest(
 /// socket I/O failure returns None so withTestServer can stop its server
 /// before the caller asserts. Close the socket on failure as well.
 def rawWire(port: Int32, reqText: String): Option[String] \ IO =
+    rawWireWithShutdown(port, reqText, false)
+
+/// Half-close the output when simulating a truncated body with the client
+/// still able to receive the server's rejection response.
+def rawWireWithShutdown(port: Int32, reqText: String, shutdownOutput: Bool): Option[String] \ IO =
     try {
         let socket = new Socket("127.0.0.1", port);
         let result = try {
@@ -114,6 +120,7 @@ def rawWire(port: Int32, reqText: String): Option[String] \ IO =
                 out.write(arr)
             };
             out.flush();
+            if (shutdownOutput) socket.shutdownOutput() else ();
             let input = socket.getInputStream();
             let rawBytes = input.readAllBytes();
             Some(String.fromBytes(Array.toVector(rawBytes)))
@@ -297,6 +304,167 @@ def testJdkHttpBodyTooLarge(): Unit \ { Assert, IO } =
         sendRequestH(port, "POST", "/len", Nil, Some("0123456789abcdefX"))
     );
     assertEq(expected = (413, "{\"error\":\"payload too large\"}"), (code, respBody))
+
+/// A short fixed-length body and malformed chunk framing must not be
+/// presented to a handler as a successful empty body.
+def rawPostBody(port: Int32, headers: String, rawBody: String, halfClose: Bool): (Int32, Map[String, List[String]], String) \ IO =
+    let wire = "POST /len HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n" + headers + "\r\n" + rawBody;
+    match rawWireWithShutdown(port, wire, halfClose) {
+        case Some(raw) => parseRawResponse(raw)
+        case None => (-1, Map.empty(), "IOException")
+    }
+
+@Test
+def testJdkHttpTruncatedBodyRejected(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let ((code, hs, respBody), followup) = withTestServerLimit(16, routes, port -> (
+        rawPostBody(port, "Content-Length: 6\r\n", "abc", true),
+        sendRequest(port, "POST", "/len", None, Some(""))
+    ));
+    assertEq(expected = (400, "{\"error\":\"invalid request body\"}"), (code, respBody));
+    assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", hs)));
+    assertEq(expected = (200, "0"), followup)
+
+@Test
+def testJdkHttpMalformedChunkRejected(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let (code, hs, respBody) = withTestServerLimit(16, routes, port ->
+        rawPostBody(port, "Transfer-Encoding: chunked\r\n", "Z\r\n", true)
+    );
+    assertEq(expected = (400, "{\"error\":\"invalid request body\"}"), (code, respBody));
+    assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", hs)))
+
+@Test
+def testJdkHttpChunkedAndEmptyBody(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let ((validCode, _, validBody), (emptyCode, _, emptyBody), (noBodyCode, _, noBody), (largeCode, _, largeBody)) = withTestServerLimit(4, routes, port -> (
+        rawPostBody(port, "Transfer-Encoding: chunked\r\nConnection: close\r\n", "2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n", false),
+        rawPostBody(port, "Transfer-Encoding: chunked\r\nConnection: close\r\n", "0\r\n\r\n", false),
+        rawPostBody(port, "Connection: close\r\n", "", false),
+        rawPostBody(port, "Transfer-Encoding: chunked\r\nConnection: close\r\n", "2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n", false)
+    ));
+    assertEq(expected = (200, "4"), (validCode, validBody));
+    assertEq(expected = (200, "0"), (emptyCode, emptyBody));
+    assertEq(expected = (200, "0"), (noBodyCode, noBody));
+    assertEq(expected = (413, "{\"error\":\"payload too large\"}"), (largeCode, largeBody))
+
+/// Read only one response's header and known-size body; don't wait for EOF
+/// while HttpServer may be draining unread input after the response.
+def readRawHeaderPrefix(input: InputStream, acc: List[Int8], remaining: Int32): Option[String] \ IO =
+    match acc {
+        case 10i8 :: 13i8 :: 10i8 :: 13i8 :: _ => Some(String.fromBytes(List.toVector(List.reverse(acc))))
+        case _ =>
+            if (remaining == 0)
+                None
+            else
+                let b = input.read();
+                if (b < 0) None
+                else readRawHeaderPrefix(input, Int32.truncateToInt8(b) :: acc, remaining - 1)
+    }
+
+@Test
+def testJdkHttpOversizedPrefixRejectedBeforeDrain(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let expected = "{\"error\":\"payload too large\"}";
+    let response = withTestServerLimit(4, routes, port -> try {
+        let socket = new Socket("127.0.0.1", port);
+        let result = try {
+            socket.setSoTimeout(5000);
+            let out = socket.getOutputStream();
+            // Declared length remains incomplete after this over-limit
+            // prefix. An implementation draining before responding stalls.
+            let req = "POST /len HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 100\r\n\r\n12345";
+            region rc {
+                out.write(Vector.toArray(rc, String.toBytes(req)))
+            };
+            out.flush();
+            let input = socket.getInputStream();
+            let prefix = match readRawHeaderPrefix(input, Nil, 8192) {
+                case None => None
+                case Some(h) =>
+                    let bytes = input.readNBytes(Vector.length(String.toBytes(expected)));
+                    Some(parseRawResponse(h + String.fromBytes(Array.toVector(bytes))))
+            };
+            // Only now let the server's possible drain complete.
+            socket.shutdownOutput();
+            prefix
+        } catch {
+            case _: IOException => None
+        };
+        socket.close();
+        result
+    } catch {
+        case _: IOException => None
+    });
+    match response {
+        case None => assertTrue(false)
+        case Some((code, hs, respBody)) =>
+            assertEq(expected = (413, expected), (code, respBody));
+            assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", hs)))
+    }
+
+@Test
+def testJdkHttpZeroLimit(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let (empty, (largeCode, hs, largeBody)) = withTestServerLimit(0, routes, port -> (
+        sendRequest(port, "POST", "/len", None, Some("")),
+        rawPostBody(port, "Content-Length: 1\r\n", "x", false)
+    ));
+    assertEq(expected = (200, "0"), empty);
+    assertEq(expected = (413, "{\"error\":\"payload too large\"}"), (largeCode, largeBody));
+    assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", hs)))
+
+@Test
+def testJdkHttpLimitCountsUtf8Bytes(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let (exact, above) = withTestServerLimit(3, routes, port -> (
+        sendRequest(port, "POST", "/len", None, Some("あ")),
+        sendRequest(port, "POST", "/len", None, Some("あa"))
+    ));
+    assertEq(expected = (200, "1"), exact);
+    assertEq(expected = (413, "{\"error\":\"payload too large\"}"), above)
+
+@Test
+def testJdkHttpValidBodyKeepsConnection(): Unit \ { Assert, IO } =
+    let routes = post("/len", echoBodyLength) :: Nil;
+    let response = withTestServerLimit(4, routes, port -> {
+        let host = "Host: 127.0.0.1:${port}\r\n";
+        let first = "POST /len HTTP/1.1\r\n" + host + "Content-Length: 4\r\n\r\nabcd";
+        let second = "POST /len HTTP/1.1\r\n" + host + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        rawWire(port, first + second)
+    });
+    match response {
+        case None => assertTrue(false)
+        case Some(raw) => match String.splitOn(substr = "\r\n\r\n", raw) {
+            case firstHeaders :: secondHeadAndBody :: finalBody :: Nil =>
+                let (firstCode, _, firstBody) = parseRawResponse(firstHeaders + "\r\n\r\n" + String.take(1, secondHeadAndBody));
+                let (secondCode, _, secondBody) = parseRawResponse(String.drop(1, secondHeadAndBody) + "\r\n\r\n" + finalBody);
+                assertEq(expected = (200, "4"), (firstCode, firstBody));
+                assertEq(expected = (200, "0"), (secondCode, secondBody))
+            case _ => assertTrue(false)
+        }
+    }
+
+@Test
+def testJdkHttpLimitValidationPrecedesBinding(): Unit \ { Assert, IO } =
+    // Invalid port would itself fail if validation happened after address
+    // construction. Assert our specific error rather than any exception.
+    let negative = try {
+        serveWithLimit(-1, -1, Nil);
+        "unexpected success"
+    } catch {
+        case ex: IllegalArgumentException => ex.getMessage()
+    };
+    let overflow = try {
+        serveOnWithLimit("127.0.0.1", -1, 2147483647, Nil);
+        "unexpected success"
+    } catch {
+        case ex: IllegalArgumentException => ex.getMessage()
+    };
+    validateBodyLimit(0);
+    validateBodyLimit(2147483646);
+    assertEq(expected = "maxBodyBytes must be between 0 and 2147483646", negative);
+    assertEq(expected = "maxBodyBytes must be between 0 and 2147483646", overflow)
 
 @Test
 def testJdkHttpUsersJsonUnsupportedMediaType(): Unit \ { Assert, IO } =

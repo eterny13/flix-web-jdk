@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.io.InputStream
+import java.lang.IllegalArgumentException
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
@@ -139,24 +140,30 @@ def hasNoBody(code: Int32): Bool =
 /// Default request body limit: 1 MiB.
 def defaultMaxBodyBytes(): Int32 = 1048576
 
-/// 413 Payload Too Large, as {"error": "..."}.
-def payloadTooLarge(): Response =
-    Response.mk(413, "application/json; charset=utf-8", "{\"error\":\"payload too large\"}")
+/// Rejecting a request body leaves unread or invalid framing, so do not
+/// reuse its connection for a subsequent request.
+def rejectBody(code: Int32, message: String): Response =
+    Response.withHeader("Connection", "close", Response.errorJson(code, message))
 
 /// Reads the request body as a UTF-8 string, reading at most `limit + 1`
-/// bytes. Returns None if the body is larger than `limit` bytes, and
-/// Some("") on I/O failure.
-def readBody(exchange: HttpExchange, limit: Int32): Option[String] \ IO =
+/// bytes. `Err` distinguishes oversized bodies (413) from body I/O
+/// failures (400), while `Ok("")` is a genuinely valid empty body.
+/// Do not close a rejected input stream before writing the response:
+/// HttpServer may attempt to drain unread data on close. The transport
+/// response closes the exchange/connection after the rejection, and a
+/// disconnected peer might not receive the status.
+def readBody(exchange: HttpExchange, limit: Int32): Result[Response, String] \ IO =
     try {
         let stream: InputStream = exchange.getRequestBody();
         let bytes = stream.readNBytes(limit + 1);
-        stream.close();
         if (Array.length(bytes) > limit)
-            None
-        else
-            Some(String.fromBytes(Array.toVector(bytes)))
+            Err(rejectBody(413, "payload too large"))
+        else {
+            stream.close();
+            Ok(String.fromBytes(Array.toVector(bytes)))
+        }
     } catch {
-        case _: IOException => Some("")
+        case _: IOException => Err(rejectBody(400, "invalid request body"))
     }
 
 /// Reads every request header from the Java exchange.
@@ -184,11 +191,11 @@ def collectValues(reqHeaders: Headers, name: String, i: Int32, n: Int32): List[S
     else
         Objects.toString(reqHeaders.get(name).get(i)) :: collectValues(reqHeaders, name, i + 1, n)
 
-/// Builds a Flix Request from a Java exchange, or None if the body
-/// exceeds `limit` bytes.
+/// Builds a Flix Request from a Java exchange, or a rejection response
+/// if reading its body fails or exceeds `limit` bytes.
 /// Use the URI's raw query so literal question marks are preserved and
 /// encoded delimiters are decoded only by the core query parser.
-def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Option[Request] \ IO =
+def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Result[Response, Request] \ IO =
     let uri = exchange.getRequestURI();
     let path = uri.getPath();
     let qs = match Object.toOption(uri.getRawQuery()) {
@@ -196,18 +203,15 @@ def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Option[Requ
         case None => Map.empty()
     };
     match readBody(exchange, limit) {
-        case None => None
-        case Some(reqBody) =>
+        case Err(res) => Err(res)
+        case Ok(reqBody) =>
             let reqHeaders = readHeaders(exchange);
-            Some(withHeaders(reqHeaders, mk(method, path, qs, reqBody)))
+            Ok(withHeaders(reqHeaders, mk(method, path, qs, reqBody)))
     }
 
 /// Formats a one-line access log entry such as "POST /users -> 201".
 def formatLog(methodName: String, path: String, resStatus: Int32): String =
     "${methodName} ${path} -> ${resStatus}"
-
-def appHandler(routes: List[Route]): HttpHandler \ IO =
-    appHandlerWithLimit(defaultMaxBodyBytes(), routes)
 
 def appHandlerWithLimit(limit: Int32, routes: List[Route]): HttpHandler \ IO = new HttpHandler {
     def handle(_this: HttpHandler, exchange: HttpExchange): Unit \ IO =
@@ -215,8 +219,8 @@ def appHandlerWithLimit(limit: Int32, routes: List[Route]): HttpHandler \ IO = n
         let path = exchange.getRequestURI().getPath();
         let res = match fromString(methodName) {
             case Some(m) => match toRequest(exchange, m, limit) {
-                case Some(req) => router(routes, req)
-                case None => payloadTooLarge()
+                case Ok(req) => router(routes, req)
+                case Err(res) => res
             }
             case None => Response.methodNotAllowed()
         };
@@ -267,19 +271,37 @@ def pathNames(p: Path, i: Int32, n: Int32, acc: List[String]): List[String] \ IO
     else
         pathNames(p, i + 1, n, p.getName(i).toString() :: acc)
 
-/// Starts the JDK HttpServer on `port` with the given routes
-/// and blocks forever. This is the Ktor `embeddedServer` slot:
-/// swapping the engine means replacing this function only.
+/// Starts the JDK HttpServer on `port` with the given routes and the
+/// default request body limit (1 MiB), blocking indefinitely.
 pub def serve(port: Int32, routes: List[Route]): Unit \ IO =
-    serveAt(new InetSocketAddress(port), routes)
+    serveWithLimit(port, defaultMaxBodyBytes(), routes)
 
 /// Like serve, but binds to the given host (e.g. 127.0.0.1).
 pub def serveOn(host: String, port: Int32, routes: List[Route]): Unit \ IO =
-    serveAt(new InetSocketAddress(host, port), routes)
+    serveOnWithLimit(host, port, defaultMaxBodyBytes(), routes)
 
-def serveAt(address: InetSocketAddress, routes: List[Route]): Unit \ IO =
+/// Like serve, with an explicit maximum request body size in bytes.
+/// Zero accepts only empty bodies. An out-of-range limit throws
+/// IllegalArgumentException before binding the server.
+pub def serveWithLimit(port: Int32, maxBodyBytes: Int32, routes: List[Route]): Unit \ IO =
+    validateBodyLimit(maxBodyBytes);
+    serveAt(new InetSocketAddress(port), maxBodyBytes, routes)
+
+/// Like serveOn, with an explicit maximum request body size in bytes.
+pub def serveOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, routes: List[Route]): Unit \ IO =
+    validateBodyLimit(maxBodyBytes);
+    serveAt(new InetSocketAddress(host, port), maxBodyBytes, routes)
+
+/// Reserve one byte to detect an oversized body without integer overflow.
+def validateBodyLimit(maxBodyBytes: Int32): Unit \ IO =
+    if (maxBodyBytes < 0 or maxBodyBytes == 2147483647)
+        throw new IllegalArgumentException("maxBodyBytes must be between 0 and 2147483646")
+    else
+        ()
+
+def serveAt(address: InetSocketAddress, limit: Int32, routes: List[Route]): Unit \ IO =
     let server = HttpServer.create(address, 0);
-    server.createContext("/", appHandler(routes));
+    server.createContext("/", appHandlerWithLimit(limit, routes));
     server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
     server.start();
     println("Listening on port ${server.getAddress().getPort()} (Ctrl-C to stop)");
