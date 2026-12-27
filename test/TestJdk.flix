@@ -943,3 +943,75 @@ def testJdkHttpBinaryFramingPreservesOtherHeaders(): Unit \ { Assert, IO } =
     assertEq(expected = None, Map.get("transfer-encoding", hs));
     assertEq(expected = Some("application/octet-stream" :: Nil), Map.get("content-type", hs));
     assertEq(expected = Some("first=1" :: "second=2" :: Nil), Map.get("set-cookie", hs))
+
+// ---- Outbound sanitization, unrecognized methods, log sanitization, static symlink safety
+
+@Test
+def testJdkHttpSanitizesBadHeadersContentTypeAndStatus(): Unit \ { Assert, IO } =
+    let routes =
+        get("/crlf", _ -> withHeader("X-Test", "ok\r\nSet-Cookie: evil=1", ok("no"))) ::
+        get("/fold-sp", _ -> withHeader("X-Test", "ok\r\n X-Injected: 1", ok("no"))) ::
+        get("/fold-tab", _ -> withHeader("X-Test", "ok\r\n\tX-Injected: 1", ok("no"))) ::
+        get("/nul", _ -> withHeader("X-Test", "a\u0000b", ok("no"))) ::
+        get("/del", _ -> withHeader("X-Test", "a\u007fb", ok("no"))) ::
+        get("/non-ascii", _ -> withHeader("X-Test", "日本語", ok("no"))) ::
+        get("/bad-name", _ -> withHeader("Bad Name", "v", ok("no"))) ::
+        get("/empty-name", _ -> withHeader("", "v", ok("no"))) ::
+        get("/bad-ct", _ -> mkResponse(200, "text/plain\r\nX: 1", "no")) ::
+        get("/empty-ct", _ -> mkResponse(200, "", "no")) ::
+        get("/status-103", _ -> mkResponse(103, "text/plain", "")) ::
+        get("/status-99", _ -> mkResponse(99, "text/plain", "")) ::
+        get("/status-600", _ -> mkResponse(600, "text/plain", "")) ::
+        get("/ok", _ -> ok("alive")) :: Nil;
+    let paths = "/crlf" :: "/fold-sp" :: "/fold-tab" :: "/nul" :: "/del" :: "/non-ascii" ::
+        "/bad-name" :: "/empty-name" :: "/bad-ct" :: "/empty-ct" ::
+        "/status-103" :: "/status-99" :: "/status-600" :: Nil;
+    let (results, okRes) = withTestServer(routes, port -> (
+        List.map(p -> rawRequest(port, "GET", p, Nil, None), paths),
+        rawRequest(port, "GET", "/ok", Nil, None)
+    ));
+    List.forEach(match (code, hs, respBody) -> {
+        assertEq(expected = (500, "{\"error\":\"Internal Server Error\"}"), (code, respBody));
+        assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", hs)));
+        assertEq(expected = None, Map.get("set-cookie", hs));
+        assertEq(expected = None, Map.get("x-injected", hs));
+        assertEq(expected = None, Map.get("x-test", hs))
+    }, results);
+    let (okCode, _, okBody) = okRes;
+    assertEq(expected = (200, "alive"), (okCode, okBody))
+
+@Test
+def testJdkHttpUnknownMethodReturns501AndCloses(): Unit \ { Assert, IO } =
+    let routes = get("/ok", _ -> ok("alive")) :: Nil;
+    let ((c1, h1, b1), (c2, h2, b2), (c3, _, b3)) = withTestServer(routes, port -> (
+        rawRequest(port, "TRACE", "/ok", Nil, None),
+        rawRequest(port, "PROPFIND", "/ok", Nil, Some("body")),
+        rawRequest(port, "GET", "/ok", Nil, None)
+    ));
+    assertEq(expected = (501, "{\"error\":\"Not Implemented\"}"), (c1, b1));
+    assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", h1)));
+    assertEq(expected = (501, "{\"error\":\"Not Implemented\"}"), (c2, b2));
+    assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", h2)));
+    assertEq(expected = (200, "alive"), (c3, b3))
+
+@Test
+def testJdkFormatLogSanitizesControlBytesAndPreservesUtf8(): Unit \ Assert =
+    assertEq(expected = "GET /a/b -> 200", formatLog("GET\r\n", "/a\u001b\u007f/b\n", 200));
+    assertEq(expected = "GET /日本語 -> 200", formatLog("GET", "/日本語", 200))
+
+@Test
+def testJdkLoadStaticDirSkipsSymlinksAndRejectsInvalidPath(): Unit \ { Assert, IO } =
+    assertTrue(Map.isEmpty(loadStaticDir("bad\u0000path")));
+    let dir = Files.createTempDirectory("flix-web-static-symlink-");
+    let target = Files.createTempFile("flix-web-target-", ".txt");
+    Files.writeString(target, "outside");
+    Files.writeString(dir.resolve("inside.txt"), "inside");
+    Files.createSymbolicLink(dir.resolve("link.txt"), target);
+    let files = loadStaticDir(dir.toString());
+    Files.deleteIfExists(dir.resolve("link.txt"));
+    Files.deleteIfExists(dir.resolve("inside.txt"));
+    Files.deleteIfExists(dir);
+    Files.deleteIfExists(target);
+    assertTrue(Map.memberOf("inside.txt", files));
+    assertTrue(not Map.memberOf("link.txt", files));
+    assertEq(expected = 1, Map.size(files))

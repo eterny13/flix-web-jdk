@@ -2,6 +2,23 @@
 
 The JDK `HttpServer` adapter for `flix-web-core`. All Java interop is confined here. Routing decisions are made by the core (`router`).
 
+## 0.9.0
+
+- Exports `pub def loadStaticDir(rootName: String): StaticFiles \ IO` so
+  dependent applications can load static asset directories using the adapter's
+  symlink-skipping loader. Symlinks are checked before inspecting regular-file
+  status, directory walk streams are always closed, and missing, unreadable,
+  or invalid paths return an empty table.
+- Adds fail-closed outbound response validation: responses with statuses
+  outside `200..599` (including interim `1xx`), invalid/empty `Content-Type`
+  on responses with bodies, invalid header names, or non-ASCII / control /
+  CRLF / `obs-fold` header values return JSON `500` with `Connection: close`.
+- Unrecognized HTTP methods now return JSON `501 Not Implemented` with
+  `Connection: close` instead of a bare `405` without `Allow`.
+- Access logs use the raw percent-encoded URI path (falling back to `"/"` on
+  null/empty paths), reflect any `500` downgrade status, and strip ASCII
+  control bytes (`0x00..0x1F`, `0x7F`) while preserving valid UTF-8.
+
 ## 0.8.0
 
 The adapter rejects a request-body read failure with JSON HTTP 400 rather
@@ -50,6 +67,9 @@ core 0.7.0. No core upgrade is needed.
   `IllegalArgumentException` is thrown before address binding. Use an
   application-appropriate limit; these APIs buffer accepted bodies, and the
   limit is per request, not a bound on memory used by concurrent requests.
+- `loadStaticDir(rootName)` (public since 0.9.0) loads every regular
+  non-symlink file under `rootName` into an in-memory `StaticFiles` table.
+  Missing, unreadable, or invalid paths return an empty table.
 - `main()` runs the standalone demo on port 8080 and reads the `static/`
   directory relative to the current working directory. Applications should
   call `serve`, `serveOn`, or their configurable-limit variants instead.
@@ -61,10 +81,11 @@ The adapter has no public server handle, programmatic shutdown, or TLS setup API
 
 ## Quickstart: your own application
 
-Requires Java 21 and Flix 0.81.0. This example targets JDK 0.8.0 and core
-0.9.1; both GitHub package releases must be available to resolve these
-dependencies. Declare core explicitly to use route groups and typed query
-helpers, and mount core as `plain` and the JDK adapter as `unrestricted`.
+Requires Java 21 and Flix 0.81.0. This example targets JDK 0.9.0 and core
+0.10.0; both GitHub package releases must be available to resolve these
+dependencies. Declare core explicitly to use route groups, typed query
+helpers, and typed form-field helpers, and mount core as `plain` and the JDK
+adapter as `unrestricted`.
 
 `flix.toml`:
 
@@ -74,8 +95,8 @@ version = "0.1.0"
 flix = "0.81.0"
 
 [dependencies]
-"github:eterny13/flix-web-core" = { version = "0.9.1", mount = "core", security = "plain" }
-"github:eterny13/flix-web-jdk" = { version = "0.8.0", mount = "jdk", security = "unrestricted" }
+"github:eterny13/flix-web-core" = { version = "0.10.0", mount = "core", security = "plain" }
+"github:eterny13/flix-web-jdk" = { version = "0.9.0", mount = "jdk", security = "unrestricted" }
 ```
 
 `src/Main.flix`:
@@ -140,8 +161,8 @@ curl -i 'http://127.0.0.1:8080/api/products?limit=abc' # 400, JSON error
 
 This is the adapter's own dependency declaration. Its standalone checks
 continue to use the released core 0.7.0. Consumer applications can explicitly
-declare core 0.9.1 as shown above to use newer core APIs such as route groups
-and typed query helpers.
+declare core 0.10.0 as shown above to use newer core APIs such as route groups,
+typed query helpers, and typed form-field helpers.
 The core package remains pure regardless of which server binds its routes.
 Flix dependencies are published on GitHub; there are no local-path dependencies.
 
@@ -182,4 +203,4 @@ java -jar /path/to/flix.jar run # starts on port 8080
 - In the bundled demo, static files are loaded into memory at startup. Symlinks are skipped, and a request path only matches an exact key from that walk, so traversal cannot escape the directory even before `safeRelativePath` rejects `..`. Changes on disk need a restart. With the standalone adapter's minimum core 0.7.0 dependency, static responses include a deterministic ETag and support `If-None-Match` (304) and single byte ranges (206/416); `If-Modified-Since` / `If-Range` and multi-range requests are not handled by that core version. Consumers can select a newer compatible core for additional static-file features.
 - Response headers from `Response.headers` (e.g. `Allow`, `X-Content-Type-Options`, multiple `Set-Cookie` values) are forwarded to the Java exchange. The adapter owns `Transfer-Encoding` and `Content-Length`: user-supplied framing headers are filtered case-insensitively, and regular responses are framed using the actual UTF-8/binary byte count (zero for empty responses).
 - HEAD never transmits a body. A nonempty text or materialized binary body represents the hypothetical GET representation and supplies its byte length. A handler that deliberately returns empty text for HEAD may supply a single ASCII-decimal, nonnegative `Content-Length` up to Int64 max as metadata; otherwise the adapter omits the length. It is the handler's responsibility that metadata (or any represented body) matches the corresponding GET response.
-- 204 and informational statuses do not include a body or framing headers. A 205 has `Content-Length: 0` and no body. A 304 has no body and omits length unless the handler explicitly provides valid length metadata matching the corresponding 200 representation. For 1xx / 204 / 205 / 304, the adapter does not add its usual `Content-Type` header. The adapter is a single-response server; it does not support sending an informational response followed by a final response (e.g. 103 Early Hints), protocol upgrades, or streaming.
+- 204 and 304 do not include a body or framing headers. A 205 has `Content-Length: 0` and no body. A 304 has no body and omits length unless the handler explicitly provides valid length metadata matching the corresponding 200 representation. For 204 / 205 / 304, the adapter does not add its usual `Content-Type` header. Outbound status codes outside `200..599` (including interim `1xx`), invalid/empty `Content-Type` on body-bearing responses, invalid header names, and header values containing non-ASCII bytes, control characters, CRLF, or `obs-fold` fail closed with JSON `500` and `Connection: close`. Unrecognized HTTP methods receive JSON `501 Not Implemented` with `Connection: close`. The adapter is a single-response server; it does not support sending an informational response followed by a final response (e.g. 103 Early Hints), protocol upgrades, or streaming.

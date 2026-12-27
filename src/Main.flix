@@ -4,9 +4,11 @@ import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.io.InputStream
+import java.io.UncheckedIOException
 import java.lang.IllegalArgumentException
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.Iterator
@@ -66,7 +68,44 @@ def respond(exchange: HttpExchange, res: Response): Unit \ IO =
         case _: IOException =>
             exchange.close();
             println("Failed to write response")
+        case _: IllegalArgumentException =>
+            exchange.close();
+            println("Failed to write response")
     }
+
+/// Fail-closed validation of outbound status code, Content-Type, and
+/// non-framing response headers before writing to JDK HttpServer.
+/// Rejects interim 1xx and out-of-range statuses, CRLF/obs-fold, CTLs,
+/// non-ASCII header values, and invalid header names.
+def sanitizeResponse(res: Response): Response =
+    let code = status(res);
+    let validStatus = code >= 200 and code <= 599;
+    let validCt = hasNoBody(code) or (not String.isEmpty(contentType(res)) and isValidHeaderValue(contentType(res)));
+    let validHeaders = List.forAll(match (name, values) ->
+        if (isFramingHeader(name))
+            true
+        else
+            isValidHeaderName(name) and List.forAll(isValidHeaderValue, values),
+        Map.toList(responseHeaders(res)));
+    if (validStatus and validCt and validHeaders)
+        res
+    else
+        rejectBody(500, "Internal Server Error")
+
+def isValidHeaderName(name: String): Bool =
+    let bs = Vector.toList(String.toBytes(name));
+    not List.isEmpty(bs) and List.forAll(isHeaderTokenByte, bs)
+
+def isHeaderTokenByte(b: Int8): Bool =
+    (b >= 48i8 and b <= 57i8) or (b >= 65i8 and b <= 90i8) or (b >= 97i8 and b <= 122i8) or
+    b == 33i8 or b == 35i8 or b == 36i8 or b == 37i8 or b == 38i8 or b == 39i8 or
+    b == 42i8 or b == 43i8 or b == 45i8 or b == 46i8 or b == 94i8 or b == 95i8 or
+    b == 96i8 or b == 124i8 or b == 126i8
+
+/// Printable US-ASCII or HTAB only; blocks CR/LF, obs-fold, NUL, CTLs,
+/// DEL, and non-ASCII bytes.
+def isValidHeaderValue(value: String): Bool =
+    List.forAll(b -> b == 9i8 or (b >= 32i8 and b <= 126i8), Vector.toList(String.toBytes(value)))
 
 def isFramingHeader(name: String): Bool =
     let lower = String.toLowerCase(name);
@@ -191,13 +230,28 @@ def collectValues(reqHeaders: Headers, name: String, i: Int32, n: Int32): List[S
     else
         Objects.toString(reqHeaders.get(name).get(i)) :: collectValues(reqHeaders, name, i + 1, n)
 
+/// Returns the decoded URI path, falling back to "/" when null or empty.
+def decodedRequestPath(exchange: HttpExchange): String \ IO =
+    match Object.toOption(exchange.getRequestURI().getPath()) {
+        case Some(p) => if (String.isEmpty(p)) "/" else p
+        case None => "/"
+    }
+
+/// Returns the raw (percent-encoded) URI path for access logging,
+/// falling back to "/" when null or empty.
+def rawRequestPath(exchange: HttpExchange): String \ IO =
+    match Object.toOption(exchange.getRequestURI().getRawPath()) {
+        case Some(p) => if (String.isEmpty(p)) "/" else p
+        case None => "/"
+    }
+
 /// Builds a Flix Request from a Java exchange, or a rejection response
 /// if reading its body fails or exceeds `limit` bytes.
 /// Use the URI's raw query so literal question marks are preserved and
 /// encoded delimiters are decoded only by the core query parser.
 def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Result[Response, Request] \ IO =
     let uri = exchange.getRequestURI();
-    let path = uri.getPath();
+    let path = decodedRequestPath(exchange);
     let qs = match Object.toOption(uri.getRawQuery()) {
         case Some(raw) => parseQuery(raw)
         case None => Map.empty()
@@ -209,49 +263,68 @@ def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Result[Resp
             Ok(withHeaders(reqHeaders, mk(method, path, qs, reqBody)))
     }
 
+/// Strips ASCII control bytes (0x00..0x1F, 0x7F) from a log field while
+/// preserving valid UTF-8 bytes.
+def sanitizeLogField(s: String): String =
+    let kept = List.filter(b -> not ((b >= 0i8 and b < 32i8) or b == 127i8), Vector.toList(String.toBytes(s)));
+    String.fromBytes(List.toVector(kept))
+
 /// Formats a one-line access log entry such as "POST /users -> 201".
 def formatLog(methodName: String, path: String, resStatus: Int32): String =
-    "${methodName} ${path} -> ${resStatus}"
+    "${sanitizeLogField(methodName)} ${sanitizeLogField(path)} -> ${resStatus}"
 
 def appHandlerWithLimit(limit: Int32, routes: List[Route]): HttpHandler \ IO = new HttpHandler {
     def handle(_this: HttpHandler, exchange: HttpExchange): Unit \ IO =
         let methodName = exchange.getRequestMethod();
-        let path = exchange.getRequestURI().getPath();
-        let res = match fromString(methodName) {
+        let logPath = rawRequestPath(exchange);
+        let rawRes = match fromString(methodName) {
             case Some(m) => match toRequest(exchange, m, limit) {
                 case Ok(req) => router(routes, req)
                 case Err(res) => res
             }
-            case None => Response.methodNotAllowed()
+            case None => rejectBody(501, "Not Implemented")
         };
+        let res = sanitizeResponse(rawRes);
         respond(exchange, res);
-        println(formatLog(methodName, path, status(res)))
+        println(formatLog(methodName, logPath, status(res)))
 }
 
 /// Reads every regular file under the directory `rootName` into an
 /// in-memory static file table. Keys are relative paths with "/"
 /// separators, e.g. "index.html" or "img/logo.png". Symbolic links are
-/// skipped, so the table never points outside the directory. A missing
-/// or unreadable directory gives an empty table, so every request 404s.
-def loadStaticDir(rootName: String): StaticFiles \ IO =
-    let root = Paths.get(rootName);
-    if (not Files.isDirectory(root))
-        Map.empty()
-    else
-        try {
+/// skipped before inspecting file status, so the table never follows or
+/// points outside the directory. A missing, invalid, or unreadable
+/// directory gives an empty table, so every request 404s.
+pub def loadStaticDir(rootName: String): StaticFiles \ IO =
+    try {
+        let root = Paths.get(rootName);
+        if (not Files.isDirectory(root))
+            Map.empty()
+        else {
             let stream: Stream[Path] = Files.walk(root);
-            let it: Iterator[Path] = stream.iterator();
-            let files = collectStaticFiles(root, it, Map.empty());
-            stream.close();
+            let files = try {
+                collectStaticFiles(root, stream.iterator(), Map.empty())
+            } catch {
+                case _: IOException => Map.empty()
+                case _: UncheckedIOException => Map.empty()
+            };
+            try {
+                stream.close()
+            } catch {
+                case _: IOException => ()
+            };
             files
-        } catch {
-            case _: IOException => Map.empty()
         }
+    } catch {
+        case _: IOException => Map.empty()
+        case _: UncheckedIOException => Map.empty()
+        case _: InvalidPathException => Map.empty()
+    }
 
 def collectStaticFiles(root: Path, it: Iterator[Path], acc: StaticFiles): StaticFiles \ IO =
     if (it.hasNext()) {
         let p = it.next();
-        if (Files.isRegularFile(p) and not Files.isSymbolicLink(p)) {
+        if (not Files.isSymbolicLink(p) and Files.isRegularFile(p)) {
             let rel = relativeKey(root.relativize(p));
             let bytes = Vector.toList(Array.toVector(Files.readAllBytes(p)));
             collectStaticFiles(root, it, Map.insert(rel, file(staticContentType(rel), bytes), acc))
