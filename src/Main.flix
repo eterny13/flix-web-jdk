@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.io.InputStream
 import java.io.UncheckedIOException
+import java.lang.Exception
 import java.lang.IllegalArgumentException
 import java.net.InetSocketAddress
 import java.nio.file.Files
@@ -14,6 +15,7 @@ import java.nio.file.Paths
 import java.util.Iterator
 import java.util.Objects
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.stream.Stream
 
@@ -22,7 +24,7 @@ use core::Web.Method.{Method, fromString}
 use core::Web.Request.{Request, mk, parseQuery, withHeaders}
 use core::Web.Response.{Response, status, contentType, body}
 use core::Web.Response.{bodyBytes, headers => responseHeaders}
-use core::Web.Route.{Route, router}
+use core::Web.Route.{Route, Handler, router}
 use core::Web.StaticFile.{StaticFiles, file, contentType => staticContentType}
 
 /// Adapter boundary: converts a Java HttpExchange into a Flix
@@ -273,13 +275,18 @@ def sanitizeLogField(s: String): String =
 def formatLog(methodName: String, path: String, resStatus: Int32): String =
     "${sanitizeLogField(methodName)} ${sanitizeLogField(path)} -> ${resStatus}"
 
-def appHandlerWithLimit(limit: Int32, routes: List[Route]): HttpHandler \ IO = new HttpHandler {
+def exchangeHandlerWithLimit(limit: Int32, h: Handler): HttpHandler \ IO = new HttpHandler {
     def handle(_this: HttpHandler, exchange: HttpExchange): Unit \ IO =
         let methodName = exchange.getRequestMethod();
         let logPath = rawRequestPath(exchange);
         let rawRes = match fromString(methodName) {
             case Some(m) => match toRequest(exchange, m, limit) {
-                case Ok(req) => router(routes, req)
+                case Ok(req) =>
+                    try {
+                        h(req)
+                    } catch {
+                        case _: Exception => rejectBody(500, "Internal Server Error")
+                    }
                 case Err(res) => res
             }
             case None => rejectBody(501, "Not Implemented")
@@ -344,6 +351,57 @@ def pathNames(p: Path, i: Int32, n: Int32, acc: List[String]): List[String] \ IO
     else
         pathNames(p, i + 1, n, p.getName(i).toString() :: acc)
 
+/// Handle to a running JDK HttpServer instance returned by `start*`.
+pub enum Server({
+    raw = HttpServer,
+    executor = ExecutorService
+})
+
+/// Returns the local port the running `server` is bound to.
+pub def serverPort(server: Server): Int32 \ IO =
+    match server {
+        case Server.Server(x) => x#raw.getAddress().getPort()
+    }
+
+/// Stops the running `server`, waiting up to `delaySeconds` for active
+/// exchanges to finish, and initiates shutdown of its executor.
+/// Calling `stopServer` with a negative delay throws IllegalArgumentException.
+pub def stopServer(server: Server, delaySeconds: Int32): Unit \ IO =
+    if (delaySeconds < 0)
+        throw new IllegalArgumentException("delaySeconds must be non-negative")
+    else
+        match server {
+            case Server.Server(x) =>
+                x#raw.stop(delaySeconds);
+                x#executor.shutdown()
+        }
+
+/// Starts the JDK HttpServer on `port` with the default body limit (1 MiB)
+/// and returns a handle without blocking.
+pub def start(port: Int32, routes: List[Route]): Server \ IO =
+    startWithLimit(port, defaultMaxBodyBytes(), routes)
+
+/// Like `start`, but binds to the given host (e.g. "127.0.0.1").
+pub def startOn(host: String, port: Int32, routes: List[Route]): Server \ IO =
+    startOnWithLimit(host, port, defaultMaxBodyBytes(), routes)
+
+/// Like `start`, with an explicit maximum request body size in bytes.
+/// Validates `maxBodyBytes` before binding the server.
+pub def startWithLimit(port: Int32, maxBodyBytes: Int32, routes: List[Route]): Server \ IO =
+    validateBodyLimit(maxBodyBytes);
+    startHandlerAt(new InetSocketAddress(port), maxBodyBytes, req -> router(routes, req))
+
+/// Like `startOn`, with an explicit maximum request body size in bytes.
+/// Validates `maxBodyBytes` before binding the server.
+pub def startOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, routes: List[Route]): Server \ IO =
+    startHandlerOnWithLimit(host, port, maxBodyBytes, req -> router(routes, req))
+
+/// Starts a non-blocking JDK HttpServer backed by a single pure `Handler`
+/// (for example a globally wrapped router), with an explicit body limit.
+pub def startHandlerOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, h: Handler): Server \ IO =
+    validateBodyLimit(maxBodyBytes);
+    startHandlerAt(new InetSocketAddress(host, port), maxBodyBytes, h)
+
 /// Starts the JDK HttpServer on `port` with the given routes and the
 /// default request body limit (1 MiB), blocking indefinitely.
 pub def serve(port: Int32, routes: List[Route]): Unit \ IO =
@@ -358,12 +416,17 @@ pub def serveOn(host: String, port: Int32, routes: List[Route]): Unit \ IO =
 /// IllegalArgumentException before binding the server.
 pub def serveWithLimit(port: Int32, maxBodyBytes: Int32, routes: List[Route]): Unit \ IO =
     validateBodyLimit(maxBodyBytes);
-    serveAt(new InetSocketAddress(port), maxBodyBytes, routes)
+    serveHandlerAt(new InetSocketAddress(port), maxBodyBytes, req -> router(routes, req))
 
 /// Like serveOn, with an explicit maximum request body size in bytes.
 pub def serveOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, routes: List[Route]): Unit \ IO =
+    serveHandlerOnWithLimit(host, port, maxBodyBytes, req -> router(routes, req))
+
+/// Starts a blocking JDK HttpServer backed by a single pure `Handler`
+/// (for example a globally wrapped router), with an explicit body limit.
+pub def serveHandlerOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, h: Handler): Unit \ IO =
     validateBodyLimit(maxBodyBytes);
-    serveAt(new InetSocketAddress(host, port), maxBodyBytes, routes)
+    serveHandlerAt(new InetSocketAddress(host, port), maxBodyBytes, h)
 
 /// Reserve one byte to detect an oversized body without integer overflow.
 def validateBodyLimit(maxBodyBytes: Int32): Unit \ IO =
@@ -372,12 +435,17 @@ def validateBodyLimit(maxBodyBytes: Int32): Unit \ IO =
     else
         ()
 
-def serveAt(address: InetSocketAddress, limit: Int32, routes: List[Route]): Unit \ IO =
+def startHandlerAt(address: InetSocketAddress, limit: Int32, h: Handler): Server \ IO =
     let server = HttpServer.create(address, 0);
-    server.createContext("/", appHandlerWithLimit(limit, routes));
-    server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+    server.createContext("/", exchangeHandlerWithLimit(limit, h));
+    let executor = Executors.newVirtualThreadPerTaskExecutor();
+    server.setExecutor(executor);
     server.start();
-    println("Listening on port ${server.getAddress().getPort()} (Ctrl-C to stop)");
+    Server.Server({ raw = server, executor = executor })
+
+def serveHandlerAt(address: InetSocketAddress, limit: Int32, h: Handler): Unit \ IO =
+    let server = startHandlerAt(address, limit, h);
+    println("Listening on port ${serverPort(server)} (Ctrl-C to stop)");
     // Virtual threads are daemon threads, so the JVM would exit as soon
     // as main returns. Block main forever; Ctrl-C terminates the process.
     let latch = new CountDownLatch(1);

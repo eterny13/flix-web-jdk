@@ -16,7 +16,7 @@ use core::Web.Method.{Method, Get, Post}
 use core::Web.Request.{Request, header, mk, parseQuery, withHeaders, queryParam}
 use core::Web.Request.{body => requestBody}
 use core::Web.Response.{Response, body, ok, status, withHeader, addHeader, binary, mk => mkResponse}
-use core::Web.Route.{Route, get, post, head => headRoute}
+use core::Web.Route.{Route, get, post, head => headRoute, router}
 use core::Web.Cors.{apply => corsApply, defaultConfig => corsDefaultConfig, withAllowOrigins => corsWithAllowOrigins}
 
 def jdkReq(method: Method, path: String): Request =
@@ -32,7 +32,7 @@ def withTestServer(routes: List[Route], f: Int32 -> a \ IO): a \ IO =
 
 def withTestServerLimit(limit: Int32, routes: List[Route], f: Int32 -> a \ IO): a \ IO =
     let server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.createContext("/", appHandlerWithLimit(limit, routes));
+    server.createContext("/", exchangeHandlerWithLimit(limit, req -> router(routes, req)));
     server.start();
     let port = server.getAddress().getPort();
     let result = f(port);
@@ -1015,3 +1015,59 @@ def testJdkLoadStaticDirSkipsSymlinksAndRejectsInvalidPath(): Unit \ { Assert, I
     assertTrue(Map.memberOf("inside.txt", files));
     assertTrue(not Map.memberOf("link.txt", files));
     assertEq(expected = 1, Map.size(files))
+
+// ---- Programmatic Server lifecycle, Handler entry point, and exception recovery
+
+@Test
+def testJdkProgrammaticServerLifecycle(): Unit \ { Assert, IO } =
+    let routes = get("/ping", _ -> ok("pong")) :: Nil;
+    let server = startOn("127.0.0.1", 0, routes);
+    let port = serverPort(server);
+    assertTrue(port > 0);
+    let (code, respBody) = sendRequest(port, "GET", "/ping", None, None);
+    stopServer(server, 0);
+    stopServer(server, 0);
+    let negErr = try {
+        stopServer(server, -1);
+        "unexpected"
+    } catch {
+        case ex: IllegalArgumentException => ex.getMessage()
+    };
+    assertEq(expected = (200, "pong"), (code, respBody));
+    assertEq(expected = "delaySeconds must be non-negative", negErr)
+
+@Test
+def testJdkStartHandlerWrapsErrorsAndEnforcesLimit(): Unit \ { Assert, IO } =
+    let routes =
+        get("/ok", _ -> ok("yes")) ::
+        post("/echo", req -> ok(requestBody(req))) :: Nil;
+    let wrapped = req -> withHeader("X-Global", "1", router(routes, req));
+    let server = startHandlerOnWithLimit("127.0.0.1", 0, 4, wrapped);
+    let port = serverPort(server);
+    let r200 = rawRequest(port, "GET", "/ok", Nil, None);
+    let r404 = rawRequest(port, "GET", "/missing", Nil, None);
+    let r405 = rawRequest(port, "POST", "/ok", Nil, None);
+    let r413 = rawRequest(port, "POST", "/echo", Nil, Some("12345"));
+    stopServer(server, 0);
+    let (c200, h200, _) = r200;
+    let (c404, h404, _) = r404;
+    let (c405, h405, _) = r405;
+    let (c413, h413, b413) = r413;
+    assertEq(expected = (200, "1"), (c200, rawHeader("X-Global", h200)));
+    assertEq(expected = (404, "1"), (c404, rawHeader("X-Global", h404)));
+    assertEq(expected = (405, "1"), (c405, rawHeader("X-Global", h405)));
+    assertEq(expected = (413, "{\"error\":\"payload too large\"}", "close"),
+        (c413, b413, String.toLowerCase(rawHeader("Connection", h413))))
+
+@Test
+def testJdkHttpUnhandledHandlerExceptionReturns500AndCloses(): Unit \ { Assert, IO } =
+    let routes =
+        get("/boom", req -> ok("${String.charAt(0, requestBody(req))}")) ::
+        get("/ok", _ -> ok("alive")) :: Nil;
+    let ((c1, h1, b1), (c2, _, b2)) = withTestServer(routes, port -> (
+        rawRequest(port, "GET", "/boom", Nil, None),
+        rawRequest(port, "GET", "/ok", Nil, None)
+    ));
+    assertEq(expected = (500, "{\"error\":\"Internal Server Error\"}"), (c1, b1));
+    assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", h1)));
+    assertEq(expected = (200, "alive"), (c2, b2))
