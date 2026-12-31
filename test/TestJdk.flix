@@ -32,7 +32,7 @@ def withTestServer(routes: List[Route], f: Int32 -> a \ IO): a \ IO =
 
 def withTestServerLimit(limit: Int32, routes: List[Route], f: Int32 -> a \ IO): a \ IO =
     let server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.createContext("/", exchangeHandlerWithLimit(limit, req -> router(routes, req)));
+    server.createContext("/", exchangeHandlerWithLimit(limit, defaultQueryParser, req -> router(routes, req)));
     server.start();
     let port = server.getAddress().getPort();
     let result = f(port);
@@ -1071,3 +1071,46 @@ def testJdkHttpUnhandledHandlerExceptionReturns500AndCloses(): Unit \ { Assert, 
     assertEq(expected = (500, "{\"error\":\"Internal Server Error\"}"), (c1, b1));
     assertEq(expected = "close", String.toLowerCase(rawHeader("Connection", h1)));
     assertEq(expected = (200, "alive"), (c2, b2))
+
+@Test
+def testJdkQueryParserReceivesRawInputAndCanReject(): Unit \ { Assert, IO } =
+    let parse = raw ->
+        if (raw == "deny")
+            Err(mkResponse(400, "text/plain", "rejected"))
+        else
+            Ok(Map.singleton("raw", raw));
+    let server = startHandlerOnWithQueryParser("127.0.0.1", 0, 3, parse, req ->
+        ok(Option.getWithDefault("missing", queryParam("raw", req)) + "/" + requestBody(req)));
+    let port = serverPort(server);
+    let raw = sendRequest(port, "POST", "/?a=1&a=%26+?x", None, Some("123"));
+    let absent = sendRequest(port, "GET", "/", None, None);
+    let rejected = sendRequest(port, "GET", "/?deny", None, None);
+    let large = sendRequest(port, "POST", "/?deny", None, Some("1234"));
+    stopServer(server, 0);
+    assertEq(expected = (200, "a=1&a=%26+?x/123"), raw);
+    assertEq(expected = (200, "/"), absent);
+    assertEq(expected = (400, "rejected"), rejected);
+    assertEq(expected = (413, "{\"error\":\"payload too large\"}"), large)
+
+@Test
+def testJdkQueryParserFailuresUseNormalResponseGuards(): Unit \ { Assert, IO } =
+    let parse = raw ->
+        if (raw == "bad")
+            Err(withHeader("X-Bad", "a\r\nb", ok("hidden")))
+        else
+            Ok(Map.singleton("first", "${String.charAt(0, raw)}"));
+    let server = startHandlerOnWithQueryParser("127.0.0.1", 0, 0, parse, _ -> ok("alive"));
+    let port = serverPort(server);
+    let invalid = rawRequest(port, "GET", "/?bad", Nil, None);
+    let thrown = rawRequest(port, "GET", "/", Nil, None);
+    let valid = sendRequest(port, "GET", "/?good", None, None);
+    stopServer(server, 0);
+    List.forEach(match (code, hs, b) ->
+        assertEq(expected = (500, "close", "{\"error\":\"Internal Server Error\"}"),
+            (code, String.toLowerCase(rawHeader("Connection", hs)), b)), invalid :: thrown :: Nil);
+    assertEq(expected = (200, "alive"), valid)
+
+@Test
+def testJdkDefaultQueryParserStillUsesLastValue(): Unit \ { Assert, IO } =
+    let result = withTestServer(app(), port -> sendRequest(port, "GET", "/search?q=one&q=two", None, None));
+    assertEq(expected = (200, "Search: two"), result)

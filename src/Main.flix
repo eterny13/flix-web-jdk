@@ -247,22 +247,29 @@ def rawRequestPath(exchange: HttpExchange): String \ IO =
         case None => "/"
     }
 
-/// Builds a Flix Request from a Java exchange, or a rejection response
-/// if reading its body fails or exceeds `limit` bytes.
-/// Use the URI's raw query so literal question marks are preserved and
-/// encoded delimiters are decoded only by the core query parser.
-def toRequest(exchange: HttpExchange, method: Method, limit: Int32): Result[Response, Request] \ IO =
-    let uri = exchange.getRequestURI();
-    let path = decodedRequestPath(exchange);
-    let qs = match Object.toOption(uri.getRawQuery()) {
-        case Some(raw) => parseQuery(raw)
-        case None => Map.empty()
-    };
+/// Parses the raw query (without '?', empty when absent) or rejects the request.
+pub type alias QueryParser = String -> Result[Response, Map[String, String]]
+
+def defaultQueryParser(raw: String): Result[Response, Map[String, String]] =
+    Ok(parseQuery(raw))
+
+/// Finish reading the bounded body before calling application code, so a
+/// parser rejection can use the same response path as a handler response.
+def dispatch(exchange: HttpExchange, method: Method, limit: Int32, parse: QueryParser, h: Handler): Response \ IO =
     match readBody(exchange, limit) {
-        case Err(res) => Err(res)
+        case Err(res) => res
         case Ok(reqBody) =>
-            let reqHeaders = readHeaders(exchange);
-            Ok(withHeaders(reqHeaders, mk(method, path, qs, reqBody)))
+            let raw = Option.getWithDefault("", Object.toOption(exchange.getRequestURI().getRawQuery()));
+            try {
+                match parse(raw) {
+                    case Err(res) => res
+                    case Ok(qs) =>
+                        let req = mk(method, decodedRequestPath(exchange), qs, reqBody);
+                        h(withHeaders(readHeaders(exchange), req))
+                }
+            } catch {
+                case _: Exception => rejectBody(500, "Internal Server Error")
+            }
     }
 
 /// Strips ASCII control bytes (0x00..0x1F, 0x7F) from a log field while
@@ -275,20 +282,12 @@ def sanitizeLogField(s: String): String =
 def formatLog(methodName: String, path: String, resStatus: Int32): String =
     "${sanitizeLogField(methodName)} ${sanitizeLogField(path)} -> ${resStatus}"
 
-def exchangeHandlerWithLimit(limit: Int32, h: Handler): HttpHandler \ IO = new HttpHandler {
+def exchangeHandlerWithLimit(limit: Int32, parse: QueryParser, h: Handler): HttpHandler \ IO = new HttpHandler {
     def handle(_this: HttpHandler, exchange: HttpExchange): Unit \ IO =
         let methodName = exchange.getRequestMethod();
         let logPath = rawRequestPath(exchange);
         let rawRes = match fromString(methodName) {
-            case Some(m) => match toRequest(exchange, m, limit) {
-                case Ok(req) =>
-                    try {
-                        h(req)
-                    } catch {
-                        case _: Exception => rejectBody(500, "Internal Server Error")
-                    }
-                case Err(res) => res
-            }
+            case Some(m) => dispatch(exchange, m, limit, parse, h)
             case None => rejectBody(501, "Not Implemented")
         };
         let res = sanitizeResponse(rawRes);
@@ -389,7 +388,7 @@ pub def startOn(host: String, port: Int32, routes: List[Route]): Server \ IO =
 /// Validates `maxBodyBytes` before binding the server.
 pub def startWithLimit(port: Int32, maxBodyBytes: Int32, routes: List[Route]): Server \ IO =
     validateBodyLimit(maxBodyBytes);
-    startHandlerAt(new InetSocketAddress(port), maxBodyBytes, req -> router(routes, req))
+    startHandlerAt(new InetSocketAddress(port), maxBodyBytes, defaultQueryParser, req -> router(routes, req))
 
 /// Like `startOn`, with an explicit maximum request body size in bytes.
 /// Validates `maxBodyBytes` before binding the server.
@@ -399,8 +398,15 @@ pub def startOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, routes:
 /// Starts a non-blocking JDK HttpServer backed by a single pure `Handler`
 /// (for example a globally wrapped router), with an explicit body limit.
 pub def startHandlerOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, h: Handler): Server \ IO =
+    startHandlerOnWithQueryParser(host, port, maxBodyBytes, defaultQueryParser, h)
+
+/// Starts a non-blocking server with a custom raw query parser. An Err
+/// response skips the handler and passes through normal response validation.
+pub def startHandlerOnWithQueryParser(
+    host: String, port: Int32, maxBodyBytes: Int32, parse: QueryParser, h: Handler
+): Server \ IO =
     validateBodyLimit(maxBodyBytes);
-    startHandlerAt(new InetSocketAddress(host, port), maxBodyBytes, h)
+    startHandlerAt(new InetSocketAddress(host, port), maxBodyBytes, parse, h)
 
 /// Starts the JDK HttpServer on `port` with the given routes and the
 /// default request body limit (1 MiB), blocking indefinitely.
@@ -416,7 +422,7 @@ pub def serveOn(host: String, port: Int32, routes: List[Route]): Unit \ IO =
 /// IllegalArgumentException before binding the server.
 pub def serveWithLimit(port: Int32, maxBodyBytes: Int32, routes: List[Route]): Unit \ IO =
     validateBodyLimit(maxBodyBytes);
-    serveHandlerAt(new InetSocketAddress(port), maxBodyBytes, req -> router(routes, req))
+    serveHandlerAt(new InetSocketAddress(port), maxBodyBytes, defaultQueryParser, req -> router(routes, req))
 
 /// Like serveOn, with an explicit maximum request body size in bytes.
 pub def serveOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, routes: List[Route]): Unit \ IO =
@@ -425,8 +431,15 @@ pub def serveOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, routes:
 /// Starts a blocking JDK HttpServer backed by a single pure `Handler`
 /// (for example a globally wrapped router), with an explicit body limit.
 pub def serveHandlerOnWithLimit(host: String, port: Int32, maxBodyBytes: Int32, h: Handler): Unit \ IO =
+    serveHandlerOnWithQueryParser(host, port, maxBodyBytes, defaultQueryParser, h)
+
+/// Starts a blocking server with a custom raw query parser. An Err
+/// response skips the handler and passes through normal response validation.
+pub def serveHandlerOnWithQueryParser(
+    host: String, port: Int32, maxBodyBytes: Int32, parse: QueryParser, h: Handler
+): Unit \ IO =
     validateBodyLimit(maxBodyBytes);
-    serveHandlerAt(new InetSocketAddress(host, port), maxBodyBytes, h)
+    serveHandlerAt(new InetSocketAddress(host, port), maxBodyBytes, parse, h)
 
 /// Reserve one byte to detect an oversized body without integer overflow.
 def validateBodyLimit(maxBodyBytes: Int32): Unit \ IO =
@@ -435,16 +448,16 @@ def validateBodyLimit(maxBodyBytes: Int32): Unit \ IO =
     else
         ()
 
-def startHandlerAt(address: InetSocketAddress, limit: Int32, h: Handler): Server \ IO =
+def startHandlerAt(address: InetSocketAddress, limit: Int32, parse: QueryParser, h: Handler): Server \ IO =
     let server = HttpServer.create(address, 0);
-    server.createContext("/", exchangeHandlerWithLimit(limit, h));
+    server.createContext("/", exchangeHandlerWithLimit(limit, parse, h));
     let executor = Executors.newVirtualThreadPerTaskExecutor();
     server.setExecutor(executor);
     server.start();
     Server.Server({ raw = server, executor = executor })
 
-def serveHandlerAt(address: InetSocketAddress, limit: Int32, h: Handler): Unit \ IO =
-    let server = startHandlerAt(address, limit, h);
+def serveHandlerAt(address: InetSocketAddress, limit: Int32, parse: QueryParser, h: Handler): Unit \ IO =
+    let server = startHandlerAt(address, limit, parse, h);
     println("Listening on port ${serverPort(server)} (Ctrl-C to stop)");
     // Virtual threads are daemon threads, so the JVM would exit as soon
     // as main returns. Block main forever; Ctrl-C terminates the process.

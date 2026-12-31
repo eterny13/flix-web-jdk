@@ -2,6 +2,13 @@
 
 The JDK `HttpServer` adapter for `flix-web-core`. All Java interop is confined here. Routing decisions are made by the core (`router`).
 
+## 0.11.0
+
+Applications can now choose how to parse the raw query string. Pass
+`Web.Request.parseQueryUnique` from core 0.12.0 to reject repeated names
+with JSON 400, or supply your own pure parser. Existing server entry points
+continue to keep the last value for each name.
+
 ## 0.10.0
 
 - Adds a programmatic non-blocking server handle (`Server`) with `start`,
@@ -102,10 +109,38 @@ The `start*` functions are non-blocking and return `Server \ IO`. Route
 handlers themselves are pure `Request -> Response` functions supplied by the
 core package, not `IO` handlers. There is no built-in TLS setup API.
 
+## Custom query parsing
+
+`startHandlerOnWithQueryParser(host, port, maxBodyBytes, parse, h)` returns a
+`Server`. The blocking variant is `serveHandlerOnWithQueryParser` with the
+same arguments. Both accept a `QueryParser` of type
+`String -> Result[Response, Map[String, String]]`.
+
+After the body passes the size and read checks, the parser receives the
+raw query without the leading `?`, or `""` if absent. An `Ok` map becomes
+`Request.queryParams` directly. An `Err` response bypasses the handler
+and its middleware, including CORS. The adapter still validates the
+response and logs the final status. Parser exceptions receive the same
+500 handling as handler exceptions.
+
+To reject duplicate names such as `?limit=1&%6Cimit=2` across all routes,
+keep the quickstart's `routes()` and replace its server import and `main`
+with the following code.
+
+```flix
+use core::Web.Request.parseQueryUnique
+use core::Web.Route.routerHandler
+use jdk::serveHandlerOnWithQueryParser
+
+def main(): Unit \ IO =
+    serveHandlerOnWithQueryParser("127.0.0.1", 8080, 1048576,
+        parseQueryUnique, routerHandler(routes()))
+```
+
 ## Quickstart: your own application
 
-Requires Java 21 and Flix 0.81.0. This example targets JDK 0.10.0 and core
-0.11.0; both GitHub package releases must be available to resolve these
+Requires Java 21 and Flix 0.81.0. This example targets JDK 0.11.0 and core
+0.12.0. Both GitHub package releases must be available to resolve these
 dependencies. Declare core explicitly to use route groups, typed query/form
 helpers, and global router middleware, and mount core as `plain` and the JDK
 adapter as `unrestricted`.
@@ -118,8 +153,8 @@ version = "0.1.0"
 flix = "0.81.0"
 
 [dependencies]
-"github:eterny13/flix-web-core" = { version = "0.11.0", mount = "core", security = "plain" }
-"github:eterny13/flix-web-jdk" = { version = "0.10.0", mount = "jdk", security = "unrestricted" }
+"github:eterny13/flix-web-core" = { version = "0.12.0", mount = "core", security = "plain" }
+"github:eterny13/flix-web-jdk" = { version = "0.11.0", mount = "jdk", security = "unrestricted" }
 ```
 
 `src/Main.flix`:
@@ -184,7 +219,7 @@ curl -i 'http://127.0.0.1:8080/api/products?limit=abc' # 400, JSON error
 
 This is the adapter's own dependency declaration. Its standalone checks
 continue to use the released core 0.7.0. Consumer applications can explicitly
-declare core 0.11.0 as shown above to use newer core APIs such as route groups,
+declare core 0.12.0 as shown above to use newer core APIs such as route groups,
 typed query/form helpers, and global router middleware.
 The core package remains pure regardless of which server binds its routes.
 Flix dependencies are published on GitHub; there are no local-path dependencies.
